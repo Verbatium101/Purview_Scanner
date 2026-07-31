@@ -1,0 +1,2049 @@
+#!/usr/bin/env python3
+"""
+Purview Migration OCR Cost Scanner v1.1
+
+Companion scanner for the Purview PDF Readiness Scanner. It inventories files that
+will be migrated to SharePoint and estimates OCR pay-as-you-go transactions for:
+
+* Supported standalone image files.
+* TIF/TIFF files, counted by image frame/page when readable.
+* Embedded images in documented SharePoint Office formats: DOCX, PPTX, XLSX.
+* Embedded images in OOXML variants (DOCM, XLSM, PPTM, templates, etc.) as a
+  separate, unverified exposure that is not silently included in the baseline.
+
+The scanner can optionally import a Purview PDF Readiness Scanner workbook and
+produce combined PDF + Office + image migration cost scenarios.
+
+Important modeling choices:
+* Standalone SharePoint/OneDrive images are not deduplicated in the estimate.
+* Office images are reported as gross occurrences, unique bytes per document,
+  and unique bytes across the scanned corpus because Microsoft documents image
+  de-duplication but does not publish enough scope detail to promise a precise
+  pre-migration bill.
+* The default OCR transaction price is USD $0.001 per transaction and is
+  configurable.
+* Original files are opened read-only and are never modified.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import datetime as dt
+import getpass
+import hashlib
+import io
+import logging
+import math
+import os
+import platform
+import queue
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import zipfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+REQ = {
+    "pandas": "pandas",
+    "openpyxl": "openpyxl",
+    "psutil": "psutil",
+    "PIL": "Pillow",
+}
+
+
+def ensure_dependencies() -> None:
+    import importlib
+
+    missing: List[str] = []
+    for module, package in REQ.items():
+        try:
+            importlib.import_module(module)
+        except ImportError:
+            missing.append(package)
+    for package in missing:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", package])
+
+
+ensure_dependencies()
+
+import pandas as pd
+import psutil
+from openpyxl import load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+from PIL import Image, UnidentifiedImageError
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+
+VERSION = "1.1"
+DEFAULT_OCR_TRANSACTION_COST = 0.001
+MAX_IMAGE_BYTES = 50 * 1024 * 1024  # Microsoft says images must be less than 50 MB.
+MIN_IMAGE_DIMENSION = 50
+MAX_IMAGE_DIMENSION = 16000
+
+# Officially documented for SharePoint and OneDrive OCR as of the v1.0 release.
+SUPPORTED_STANDALONE_IMAGE_EXTENSIONS = {
+    ".bmp", ".png", ".jpeg", ".jpg", ".jfif", ".arw", ".cr2", ".crw",
+    ".erf", ".gif", ".mef", ".mrw", ".nef", ".nrw", ".orf", ".pef",
+    ".raw", ".rw2", ".rw1", ".sr2", ".tif", ".tiff", ".heic", ".heif",
+    ".ari", ".bay", ".cap", ".cr3", ".dcs", ".dcr", ".drf", ".eip",
+    ".fff", ".iiq", ".k25", ".kdc", ".mos", ".ptx", ".pxn", ".raf",
+    ".rwl", ".srf", ".srw", ".x3f", ".dng",
+}
+
+DOCUMENTED_OFFICE_EXTENSIONS = {".docx", ".pptx", ".xlsx"}
+OOXML_VARIANT_EXTENSIONS = {
+    ".docm", ".dotx", ".dotm",
+    ".pptm", ".potx", ".potm", ".ppsx", ".ppsm",
+    ".xlsm", ".xltx", ".xltm", ".xlsb",
+}
+LEGACY_OFFICE_EXTENSIONS = {
+    ".doc", ".dot", ".ppt", ".pot", ".pps", ".xls", ".xlt",
+}
+PDF_EXTENSIONS = {".pdf"}
+
+OOXML_MEDIA_PREFIXES = {
+    ".docx": ("word/media/",),
+    ".docm": ("word/media/",),
+    ".dotx": ("word/media/",),
+    ".dotm": ("word/media/",),
+    ".pptx": ("ppt/media/",),
+    ".pptm": ("ppt/media/",),
+    ".potx": ("ppt/media/",),
+    ".potm": ("ppt/media/",),
+    ".ppsx": ("ppt/media/",),
+    ".ppsm": ("ppt/media/",),
+    ".xlsx": ("xl/media/",),
+    ".xlsm": ("xl/media/",),
+    ".xltx": ("xl/media/",),
+    ".xltm": ("xl/media/",),
+    ".xlsb": ("xl/media/",),
+}
+
+
+@dataclass
+class Source:
+    source_id: str
+    unc_path: str
+    gatekeeper_1: str = ""
+    gatekeeper_1_name: str = ""
+    gatekeeper_2: str = ""
+    gatekeeper_2_name: str = ""
+    team_1: str = ""
+    team_2: str = ""
+
+
+@dataclass
+class Candidate:
+    source: Source
+    file_path: str
+    relative_path: str
+    extension: str
+    category: str
+
+
+@dataclass
+class FileResult:
+    source_id: str
+    unc_path: str
+    file_identifier: str
+    file_path: str
+    file_name: str
+    relative_path: str
+    extension: str
+    file_category: str
+    support_status: str
+    file_size_bytes: int
+    file_size_mb: float
+    modified_time: str
+    processing_status: str
+    transaction_confidence: str
+    measured_pages_or_images: int
+    gross_candidate_transactions: int
+    planning_transactions: int
+    known_eligible_items: int
+    assumed_eligible_items: int
+    unknown_graphics_items: int
+    known_ineligible_items: int
+    embedded_media_parts: int
+    unique_embedded_images_in_document: int
+    duplicate_embedded_occurrences_in_document: int
+    width_pixels: Optional[int]
+    height_pixels: Optional[int]
+    image_frames: Optional[int]
+    dimension_status: str
+    exception_category: str
+    raw_exception: str
+    processing_seconds: float
+    notes: str
+
+
+@dataclass
+class ExceptionRecord:
+    source_id: str
+    unc_path: str
+    file_identifier: str
+    file_path: str
+    file_name: str
+    extension: str
+    exception_category: str
+    exception_type: str
+    raw_exception: str
+
+
+class Counters:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.total_files = 0
+        self.total_bytes = 0
+        self.candidates_discovered = 0
+        self.candidates_processed = 0
+        self.sources_completed = 0
+        self.sources_active = 0
+        self.queue_current = 0
+        self.queue_peak = 0
+        self.queue_capacity = 0
+        self.processing_inflight = 0
+        self.extension_counts: collections.Counter[str] = collections.Counter()
+        self.extension_bytes: collections.Counter[str] = collections.Counter()
+        self.category_counts: collections.Counter[str] = collections.Counter()
+        self.first_candidate_time: Optional[float] = None
+        self.first_processed_time: Optional[float] = None
+        self.last_processed_time: Optional[float] = None
+        self.overlapping_source_duplicates = 0
+        self.processor_threads_alive = 0
+        self.processor_unhandled_item_failures = 0
+        self.processor_thread_failures = 0
+        self.processor_restarts = 0
+        self.dedup_write_failures = 0
+
+    def record_file(self, extension: str, size: int, category: str, is_candidate: bool) -> None:
+        with self.lock:
+            self.total_files += 1
+            self.total_bytes += max(int(size), 0)
+            self.extension_counts[extension or "[no extension]"] += 1
+            self.extension_bytes[extension or "[no extension]"] += max(int(size), 0)
+            self.category_counts[category] += 1
+            if is_candidate:
+                self.candidates_discovered += 1
+                if self.first_candidate_time is None:
+                    self.first_candidate_time = time.perf_counter()
+
+    def record_processed(self) -> None:
+        with self.lock:
+            now = time.perf_counter()
+            self.candidates_processed += 1
+            self.last_processed_time = now
+            if self.first_processed_time is None:
+                self.first_processed_time = now
+
+    def processor_started(self, restarted: bool = False) -> None:
+        with self.lock:
+            self.processor_threads_alive += 1
+            if restarted:
+                self.processor_restarts += 1
+
+    def processor_stopped(self, failed: bool = False) -> None:
+        with self.lock:
+            self.processor_threads_alive = max(0, self.processor_threads_alive - 1)
+            if failed:
+                self.processor_thread_failures += 1
+
+    def record_processor_item_failure(self) -> None:
+        with self.lock:
+            self.processor_unhandled_item_failures += 1
+
+    def record_dedup_write_failure(self) -> None:
+        with self.lock:
+            self.dedup_write_failures += 1
+
+    def set_queue(self, depth: int, capacity: int, inflight: int) -> None:
+        with self.lock:
+            self.queue_current = max(int(depth), 0)
+            self.queue_capacity = max(int(capacity), 0)
+            self.processing_inflight = max(int(inflight), 0)
+            self.queue_peak = max(self.queue_peak, self.queue_current)
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "total_files": self.total_files,
+                "total_bytes": self.total_bytes,
+                "candidates_discovered": self.candidates_discovered,
+                "candidates_processed": self.candidates_processed,
+                "sources_completed": self.sources_completed,
+                "sources_active": self.sources_active,
+                "queue_current": self.queue_current,
+                "queue_peak": self.queue_peak,
+                "queue_capacity": self.queue_capacity,
+                "processing_inflight": self.processing_inflight,
+                "extension_counts": dict(self.extension_counts),
+                "extension_bytes": dict(self.extension_bytes),
+                "category_counts": dict(self.category_counts),
+                "first_candidate_time": self.first_candidate_time,
+                "first_processed_time": self.first_processed_time,
+                "last_processed_time": self.last_processed_time,
+                "overlapping_source_duplicates": self.overlapping_source_duplicates,
+                "processor_threads_alive": self.processor_threads_alive,
+                "processor_unhandled_item_failures": self.processor_unhandled_item_failures,
+                "processor_thread_failures": self.processor_thread_failures,
+                "processor_restarts": self.processor_restarts,
+                "dedup_write_failures": self.dedup_write_failures,
+            }
+
+
+class DedupStore:
+    """Disk-backed aggregate of embedded image hashes for corpus-level scenarios."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30.0)
+        self.conn.execute("PRAGMA busy_timeout=30000")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.healthy = True
+        self.write_failures = 0
+        self.last_error = ""
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS embedded_images (
+                image_hash TEXT PRIMARY KEY,
+                byte_size INTEGER NOT NULL,
+                extension TEXT NOT NULL,
+                eligibility TEXT NOT NULL,
+                occurrence_count INTEGER NOT NULL,
+                document_count INTEGER NOT NULL,
+                documented_occurrences INTEGER NOT NULL,
+                documented_documents INTEGER NOT NULL,
+                variant_occurrences INTEGER NOT NULL,
+                variant_documents INTEGER NOT NULL,
+                first_source_id TEXT,
+                first_file_identifier TEXT
+            )
+            """
+        )
+        self.conn.commit()
+
+    def add_document(
+        self,
+        items: Sequence[Tuple[str, int, str, str]],
+        documented: bool,
+        source_id: str,
+        file_identifier: str,
+    ) -> Tuple[bool, str]:
+        """Persist document image hashes without allowing SQLite failures to kill workers.
+
+        Returns (success, error_message). After a persistent SQLite failure the store is
+        marked incomplete and future writes are skipped. Per-document transaction counts
+        remain valid; only the corpus-deduplicated lower-bound scenario is unavailable.
+        """
+        if not items:
+            return True, ""
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for image_hash, byte_size, extension, eligibility in items:
+            row = grouped.setdefault(
+                image_hash,
+                {
+                    "byte_size": int(byte_size),
+                    "extension": extension,
+                    "eligibility": eligibility,
+                    "occurrence_count": 0,
+                },
+            )
+            row["occurrence_count"] += 1
+            rank = {"KnownEligible": 3, "AssumedEligible": 2, "UnknownGraphic": 1, "KnownIneligible": 0}
+            if rank.get(eligibility, 0) > rank.get(row["eligibility"], 0):
+                row["eligibility"] = eligibility
+        with self.lock:
+            if not self.healthy:
+                return False, self.last_error or "Embedded-image deduplication store is disabled after a prior failure"
+            for attempt in range(3):
+                try:
+                    cur = self.conn.cursor()
+                    cur.execute("BEGIN IMMEDIATE")
+                    for image_hash, data in grouped.items():
+                        occurrences = int(data["occurrence_count"])
+                        doc_occ = occurrences if documented else 0
+                        doc_docs = 1 if documented else 0
+                        var_occ = occurrences if not documented else 0
+                        var_docs = 1 if not documented else 0
+                        cur.execute(
+                            """
+                            INSERT INTO embedded_images (
+                                image_hash, byte_size, extension, eligibility,
+                                occurrence_count, document_count,
+                                documented_occurrences, documented_documents,
+                                variant_occurrences, variant_documents,
+                                first_source_id, first_file_identifier
+                            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(image_hash) DO UPDATE SET
+                                occurrence_count = occurrence_count + excluded.occurrence_count,
+                                document_count = document_count + 1,
+                                documented_occurrences = documented_occurrences + excluded.documented_occurrences,
+                                documented_documents = documented_documents + excluded.documented_documents,
+                                variant_occurrences = variant_occurrences + excluded.variant_occurrences,
+                                variant_documents = variant_documents + excluded.variant_documents,
+                                eligibility = CASE
+                                    WHEN embedded_images.eligibility = 'KnownEligible' THEN embedded_images.eligibility
+                                    WHEN excluded.eligibility = 'KnownEligible' THEN excluded.eligibility
+                                    WHEN embedded_images.eligibility = 'AssumedEligible' THEN embedded_images.eligibility
+                                    WHEN excluded.eligibility = 'AssumedEligible' THEN excluded.eligibility
+                                    WHEN embedded_images.eligibility = 'UnknownGraphic' THEN embedded_images.eligibility
+                                    WHEN excluded.eligibility = 'UnknownGraphic' THEN excluded.eligibility
+                                    ELSE embedded_images.eligibility
+                                END
+                            """,
+                            (
+                                image_hash,
+                                int(data["byte_size"]),
+                                str(data["extension"]),
+                                str(data["eligibility"]),
+                                occurrences,
+                                doc_occ,
+                                doc_docs,
+                                var_occ,
+                                var_docs,
+                                source_id,
+                                file_identifier,
+                            ),
+                        )
+                    self.conn.commit()
+                    return True, ""
+                except sqlite3.Error as exc:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                    error = f"{type(exc).__name__}: {exc}"
+                    if attempt < 2:
+                        time.sleep(0.25 * (2 ** attempt))
+                        continue
+                    self.healthy = False
+                    self.write_failures += 1
+                    self.last_error = error
+                    return False, error
+                except Exception as exc:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                    error = f"{type(exc).__name__}: {exc}"
+                    self.healthy = False
+                    self.write_failures += 1
+                    self.last_error = error
+                    return False, error
+        return False, "Unknown embedded-image deduplication failure"
+
+    def unique_count(self, documented: bool, include_unknown: bool = False) -> int:
+        column = "documented_documents" if documented else "variant_documents"
+        eligibilities = ("KnownEligible", "AssumedEligible", "UnknownGraphic") if include_unknown else ("KnownEligible", "AssumedEligible")
+        placeholders = ",".join("?" for _ in eligibilities)
+        with self.lock:
+            row = self.conn.execute(
+                f"SELECT COUNT(*) FROM embedded_images WHERE {column} > 0 AND eligibility IN ({placeholders})",
+                eligibilities,
+            ).fetchone()
+        return int(row[0] if row else 0)
+
+    def status(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "healthy": bool(self.healthy),
+                "write_failures": int(self.write_failures),
+                "last_error": self.last_error,
+                "path": str(self.path),
+            }
+
+    def duplicate_summary(self, limit: int = 100000) -> pd.DataFrame:
+        with self.lock:
+            rows = self.conn.execute(
+                """
+                SELECT image_hash AS ImageHash,
+                       byte_size AS ImageBytes,
+                       extension AS Extension,
+                       eligibility AS Eligibility,
+                       occurrence_count AS OccurrenceCount,
+                       document_count AS DocumentCount,
+                       documented_occurrences AS DocumentedOccurrences,
+                       documented_documents AS DocumentedDocuments,
+                       variant_occurrences AS VariantOccurrences,
+                       variant_documents AS VariantDocuments,
+                       first_source_id AS FirstSourceId,
+                       first_file_identifier AS FirstFileIdentifier
+                FROM embedded_images
+                WHERE occurrence_count > 1 OR document_count > 1
+                ORDER BY document_count DESC, occurrence_count DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+        columns = [
+            "ImageHash", "ImageBytes", "Extension", "Eligibility", "OccurrenceCount",
+            "DocumentCount", "DocumentedOccurrences", "DocumentedDocuments",
+            "VariantOccurrences", "VariantDocuments", "FirstSourceId", "FirstFileIdentifier",
+        ]
+        return pd.DataFrame(rows, columns=columns)
+
+    def close(self) -> None:
+        with self.lock:
+            self.conn.commit()
+            self.conn.close()
+
+
+class ResourceMonitor:
+    def __init__(self, path: Path, interval: float, counters: Counters, workers: int) -> None:
+        self.path = path
+        self.interval = max(float(interval), 1.0)
+        self.counters = counters
+        self.workers = workers
+        self.stop_event = threading.Event()
+        self.thread: Optional[threading.Thread] = None
+        self.rows: List[Tuple[float, float, float, float]] = []
+
+    def start(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        header = [
+            "Timestamp", "CPUPercent", "MemoryPercent", "MemoryUsedGB", "MemoryAvailableGB",
+            "ProcessorsConfigured", "ProcessorsAlive", "QueueDepth", "QueueCapacity", "QueueUtilizationPct",
+            "QueueDepthPeak", "ProcessorsInFlight", "ProcessorUnhandledItemFailures",
+            "ProcessorThreadFailures", "ProcessorRestarts", "DedupWriteFailures",
+            "SecondsSinceLastProcessed", "SourcesActive", "SourcesCompleted",
+            "FilesEnumerated", "CandidateFilesDiscovered", "CandidateFilesProcessed",
+        ]
+        with open(self.path, "w", newline="", encoding="utf-8") as handle:
+            csv.writer(handle).writerow(header)
+        psutil.cpu_percent(interval=None)
+        self.thread = threading.Thread(target=self._run, daemon=True, name="ResourceMonitor")
+        self.thread.start()
+
+    def _run(self) -> None:
+        while not self.stop_event.is_set():
+            self.sample()
+            self.stop_event.wait(self.interval)
+
+    def sample(self) -> None:
+        try:
+            cpu = float(psutil.cpu_percent(interval=None))
+            mem = psutil.virtual_memory()
+            used = round((mem.total - mem.available) / 1024 / 1024 / 1024, 3)
+            available = round(mem.available / 1024 / 1024 / 1024, 3)
+            snap = self.counters.snapshot()
+            capacity = int(snap["queue_capacity"] or 0)
+            depth = int(snap["queue_current"] or 0)
+            utilization = round(depth / capacity * 100, 2) if capacity else 0
+            last_processed = snap.get("last_processed_time")
+            seconds_since_last = round(time.perf_counter() - last_processed, 1) if last_processed else ""
+            row = [
+                dt.datetime.now().isoformat(timespec="seconds"), cpu, mem.percent, used, available,
+                self.workers, snap["processor_threads_alive"], depth, capacity, utilization, snap["queue_peak"],
+                snap["processing_inflight"], snap["processor_unhandled_item_failures"],
+                snap["processor_thread_failures"], snap["processor_restarts"], snap["dedup_write_failures"],
+                seconds_since_last, snap["sources_active"], snap["sources_completed"],
+                snap["total_files"], snap["candidates_discovered"], snap["candidates_processed"],
+            ]
+            self.rows.append((cpu, float(mem.percent), used, available))
+            with open(self.path, "a", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerow(row)
+        except Exception as exc:
+            logging.debug("Resource sample failed: %s", exc)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout=max(self.interval + 5, 10))
+
+    def summary(self) -> Dict[str, Any]:
+        if not self.rows:
+            return {"ResourceSampleCount": 0, "ResourceMetricsCsv": str(self.path)}
+        cpus = [r[0] for r in self.rows]
+        memory_percent = [r[1] for r in self.rows]
+        memory_used = [r[2] for r in self.rows]
+        memory_available = [r[3] for r in self.rows]
+        return {
+            "ResourceSampleCount": len(self.rows),
+            "AvgCPUPercent": round(sum(cpus) / len(cpus), 2),
+            "PeakCPUPercent": round(max(cpus), 2),
+            "AvgMemoryPercent": round(sum(memory_percent) / len(memory_percent), 2),
+            "PeakMemoryPercent": round(max(memory_percent), 2),
+            "AvgMemoryUsedGB": round(sum(memory_used) / len(memory_used), 3),
+            "PeakMemoryUsedGB": round(max(memory_used), 3),
+            "MinMemoryAvailableGB": round(min(memory_available), 3),
+            "ResourceMetricsCsv": str(self.path),
+        }
+
+
+def setup_logging(log_dir: Path, verbose: bool) -> Path:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / f"PurviewMigrationOCRCost_v11_{dt.datetime.now():%Y%m%d_%H%M%S}.log"
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
+        handlers=[logging.FileHandler(path, encoding="utf-8"), logging.StreamHandler(sys.stdout)],
+    )
+    logging.getLogger("PIL").setLevel(logging.WARNING)
+    logging.info("Purview Migration OCR Cost Scanner v%s starting as %s on %s", VERSION, getpass.getuser(), socket.gethostname())
+    return path
+
+
+def normalize(value: Any) -> str:
+    return "" if pd.isna(value) else str(value).strip()
+
+
+def find_column(columns: Iterable[str], required_terms: Sequence[str], fallback_terms: Sequence[str]) -> Optional[str]:
+    normalized = {str(column).strip(): str(column).strip().lower() for column in columns}
+    for original, lowered in normalized.items():
+        if all(term.lower() in lowered for term in required_terms):
+            return original
+    for original, lowered in normalized.items():
+        if any(term.lower() in lowered for term in fallback_terms):
+            return original
+    return None
+
+
+def load_sources(path: Path, sheet: Optional[str] = None) -> List[Source]:
+    frame = pd.read_excel(path, sheet_name=sheet or 0, engine="openpyxl")
+    frame.columns = [str(column).strip() for column in frame.columns]
+    folder = find_column(frame.columns, ["folder"], ["folder", "path", "unc"])
+    team_1 = find_column(frame.columns, ["team", "1"], ["team 1", "team1"])
+    team_2 = find_column(frame.columns, ["team", "2"], ["team 2", "team2"])
+    gatekeeper_1 = find_column(frame.columns, ["gate", "keeper", "1"], ["primary", "gatekeeper 1"])
+    gatekeeper_2 = find_column(frame.columns, ["gate", "keeper", "2"], ["secondary", "gatekeeper 2"])
+    if not folder:
+        raise ValueError("Could not find a Folder, Path, or UNC column in Gatekeepers.xlsx")
+    columns = list(frame.columns)
+
+    def adjacent_name(column: Optional[str]) -> Optional[str]:
+        if column and column in columns and columns.index(column) + 1 < len(columns):
+            candidate = columns[columns.index(column) + 1]
+            if candidate not in {folder, team_1, team_2, gatekeeper_1, gatekeeper_2}:
+                return candidate
+        return None
+
+    gatekeeper_1_name = adjacent_name(gatekeeper_1)
+    gatekeeper_2_name = adjacent_name(gatekeeper_2)
+    sources: List[Source] = []
+    seen: set[str] = set()
+    for _, row in frame.iterrows():
+        unc_path = normalize(row.get(folder))
+        if not unc_path:
+            continue
+        source_id = hashlib.sha256(unc_path.lower().encode("utf-8", errors="replace")).hexdigest()[:16]
+        if source_id in seen:
+            continue
+        seen.add(source_id)
+        sources.append(
+            Source(
+                source_id=source_id,
+                unc_path=unc_path,
+                gatekeeper_1=normalize(row.get(gatekeeper_1)) if gatekeeper_1 else "",
+                gatekeeper_1_name=normalize(row.get(gatekeeper_1_name)) if gatekeeper_1_name else "",
+                gatekeeper_2=normalize(row.get(gatekeeper_2)) if gatekeeper_2 else "",
+                gatekeeper_2_name=normalize(row.get(gatekeeper_2_name)) if gatekeeper_2_name else "",
+                team_1=normalize(row.get(team_1)) if team_1 else "",
+                team_2=normalize(row.get(team_2)) if team_2 else "",
+            )
+        )
+    return sources
+
+
+def classify_extension(extension: str) -> str:
+    if extension in DOCUMENTED_OFFICE_EXTENSIONS:
+        return "DocumentedOffice"
+    if extension in OOXML_VARIANT_EXTENSIONS:
+        return "OOXMLVariant"
+    if extension in LEGACY_OFFICE_EXTENSIONS:
+        return "LegacyOffice"
+    if extension in SUPPORTED_STANDALONE_IMAGE_EXTENSIONS:
+        return "StandaloneImage"
+    if extension in PDF_EXTENSIONS:
+        return "PDFDelegated"
+    return "Other"
+
+
+def file_identifier(path: str) -> str:
+    return hashlib.sha256(os.path.normcase(os.path.abspath(path)).encode("utf-8", errors="replace")).hexdigest()[:24]
+
+
+def safe_stat(path: str) -> os.stat_result:
+    return os.stat(path, follow_symlinks=False)
+
+
+def modified_iso(stat_result: os.stat_result) -> str:
+    return dt.datetime.fromtimestamp(stat_result.st_mtime).isoformat(timespec="seconds")
+
+
+def inspect_image_bytes(data: bytes, extension: str) -> Tuple[str, Optional[int], Optional[int], Optional[int], str]:
+    """Return eligibility, width, height, frames, and notes for one image payload."""
+    if len(data) >= MAX_IMAGE_BYTES:
+        return "KnownIneligible", None, None, None, "Image payload is 50 MB or larger"
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            width, height = image.size
+            frames = int(getattr(image, "n_frames", 1) or 1)
+            valid = MIN_IMAGE_DIMENSION <= width <= MAX_IMAGE_DIMENSION and MIN_IMAGE_DIMENSION <= height <= MAX_IMAGE_DIMENSION
+            if valid:
+                return "KnownEligible", int(width), int(height), frames, "Dimensions verified"
+            return "KnownIneligible", int(width), int(height), frames, "Dimensions outside the documented OCR range"
+    except Exception as exc:
+        if extension in SUPPORTED_STANDALONE_IMAGE_EXTENSIONS:
+            return "AssumedEligible", None, None, None, f"Supported extension; local decoder could not verify dimensions: {type(exc).__name__}"
+        return "UnknownGraphic", None, None, None, f"Embedded graphic format is not explicitly documented: {type(exc).__name__}"
+
+
+def inspect_standalone_image(candidate: Candidate, stat_result: os.stat_result, started: float) -> Tuple[FileResult, List[Tuple[str, int, str, str]]]:
+    path = candidate.file_path
+    extension = candidate.extension
+    identifier = file_identifier(path)
+    size = int(stat_result.st_size)
+    common = dict(
+        source_id=candidate.source.source_id,
+        unc_path=candidate.source.unc_path,
+        file_identifier=identifier,
+        file_path=path,
+        file_name=os.path.basename(path),
+        relative_path=candidate.relative_path,
+        extension=extension,
+        file_category="StandaloneImage",
+        support_status="DocumentedSupported",
+        file_size_bytes=size,
+        file_size_mb=round(size / 1024 / 1024, 4),
+        modified_time=modified_iso(stat_result),
+        embedded_media_parts=0,
+        unique_embedded_images_in_document=0,
+        duplicate_embedded_occurrences_in_document=0,
+    )
+    if size >= MAX_IMAGE_BYTES:
+        return FileResult(
+            **common,
+            processing_status="KnownIneligible",
+            transaction_confidence="High",
+            measured_pages_or_images=0,
+            gross_candidate_transactions=0,
+            planning_transactions=0,
+            known_eligible_items=0,
+            assumed_eligible_items=0,
+            unknown_graphics_items=0,
+            known_ineligible_items=1,
+            width_pixels=None,
+            height_pixels=None,
+            image_frames=None,
+            dimension_status="FileTooLarge",
+            exception_category="",
+            raw_exception="",
+            processing_seconds=round(time.perf_counter() - started, 4),
+            notes="File is 50 MB or larger and outside the documented OCR image limit",
+        ), []
+
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            frames = int(getattr(image, "n_frames", 1) or 1)
+            dimensions_valid = MIN_IMAGE_DIMENSION <= width <= MAX_IMAGE_DIMENSION and MIN_IMAGE_DIMENSION <= height <= MAX_IMAGE_DIMENSION
+            if not dimensions_valid:
+                transactions = 0
+                status = "KnownIneligible"
+                confidence = "High"
+                eligible = 0
+                ineligible = frames if extension in {".tif", ".tiff"} else 1
+                notes = "Image dimensions are outside the documented OCR range"
+                dimension_status = "OutsideRange"
+            else:
+                transactions = frames if extension in {".tif", ".tiff"} else 1
+                status = "Measured"
+                confidence = "High"
+                eligible = transactions
+                ineligible = 0
+                notes = "TIFF frames/pages measured" if extension in {".tif", ".tiff"} else "Standalone image counts as one transaction"
+                dimension_status = "VerifiedEligible"
+            return FileResult(
+                **common,
+                processing_status=status,
+                transaction_confidence=confidence,
+                measured_pages_or_images=int(transactions),
+                gross_candidate_transactions=int(transactions),
+                planning_transactions=int(transactions),
+                known_eligible_items=int(eligible),
+                assumed_eligible_items=0,
+                unknown_graphics_items=0,
+                known_ineligible_items=int(ineligible),
+                width_pixels=int(width),
+                height_pixels=int(height),
+                image_frames=int(frames),
+                dimension_status=dimension_status,
+                exception_category="",
+                raw_exception="",
+                processing_seconds=round(time.perf_counter() - started, 4),
+                notes=notes,
+            ), []
+    except Exception as exc:
+        # Microsoft documents many RAW formats that Pillow may not decode. Count one
+        # transaction by extension unless this is TIFF, where page count is material.
+        if extension not in {".tif", ".tiff"}:
+            return FileResult(
+                **common,
+                processing_status="AssumedEligibleByExtension",
+                transaction_confidence="Medium",
+                measured_pages_or_images=1,
+                gross_candidate_transactions=1,
+                planning_transactions=1,
+                known_eligible_items=0,
+                assumed_eligible_items=1,
+                unknown_graphics_items=0,
+                known_ineligible_items=0,
+                width_pixels=None,
+                height_pixels=None,
+                image_frames=None,
+                dimension_status="NotLocallyVerified",
+                exception_category="LocalDecoderUnavailable",
+                raw_exception=f"{type(exc).__name__}: {exc}",
+                processing_seconds=round(time.perf_counter() - started, 4),
+                notes="Supported SharePoint image extension; estimated as one transaction because local dimensions could not be verified",
+            ), []
+        return FileResult(
+            **common,
+            processing_status="NeedsTIFFPageEstimate",
+            transaction_confidence="Low",
+            measured_pages_or_images=0,
+            gross_candidate_transactions=0,
+            planning_transactions=0,
+            known_eligible_items=0,
+            assumed_eligible_items=0,
+            unknown_graphics_items=0,
+            known_ineligible_items=0,
+            width_pixels=None,
+            height_pixels=None,
+            image_frames=None,
+            dimension_status="NotLocallyVerified",
+            exception_category="TIFFPageCountUnavailable",
+            raw_exception=f"{type(exc).__name__}: {exc}",
+            processing_seconds=round(time.perf_counter() - started, 4),
+            notes="TIFF is supported, but its page count requires cohort estimation",
+        ), []
+
+
+def inspect_office(candidate: Candidate, stat_result: os.stat_result, started: float) -> Tuple[FileResult, List[Tuple[str, int, str, str]]]:
+    path = candidate.file_path
+    extension = candidate.extension
+    identifier = file_identifier(path)
+    size = int(stat_result.st_size)
+    documented = extension in DOCUMENTED_OFFICE_EXTENSIONS
+    support_status = "DocumentedSupported" if documented else "UnverifiedOOXMLVariant"
+    media_prefixes = OOXML_MEDIA_PREFIXES.get(extension, ())
+    hash_items: List[Tuple[str, int, str, str]] = []
+    widths: List[int] = []
+    heights: List[int] = []
+    known_eligible = 0
+    assumed_eligible = 0
+    unknown_graphics = 0
+    known_ineligible = 0
+    media_count = 0
+    notes: List[str] = []
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            media_names = [
+                name for name in archive.namelist()
+                if not name.endswith("/") and any(name.lower().startswith(prefix) for prefix in media_prefixes)
+            ]
+            media_count = len(media_names)
+            for name in media_names:
+                data = archive.read(name)
+                media_extension = Path(name).suffix.lower()
+                image_hash = hashlib.sha256(data).hexdigest()
+                eligibility, width, height, _frames, item_note = inspect_image_bytes(data, media_extension)
+                hash_items.append((image_hash, len(data), media_extension, eligibility))
+                if width is not None:
+                    widths.append(width)
+                if height is not None:
+                    heights.append(height)
+                if eligibility == "KnownEligible":
+                    known_eligible += 1
+                elif eligibility == "AssumedEligible":
+                    assumed_eligible += 1
+                elif eligibility == "UnknownGraphic":
+                    unknown_graphics += 1
+                else:
+                    known_ineligible += 1
+                if eligibility in {"UnknownGraphic", "KnownIneligible"} and len(notes) < 10:
+                    notes.append(f"{name}: {item_note}")
+        unique_planning_hashes = {
+            image_hash for image_hash, _size, _ext, eligibility in hash_items
+            if eligibility in {"KnownEligible", "AssumedEligible"}
+        }
+        eligible_occurrences = known_eligible + assumed_eligible
+        gross_upper = eligible_occurrences + unknown_graphics
+        duplicate_occurrences = max(eligible_occurrences - len(unique_planning_hashes), 0)
+        processing_status = "Measured"
+        confidence = "High" if unknown_graphics == 0 else "Medium"
+        if not documented:
+            confidence = "Low"
+        if media_count == 0:
+            confidence = "High" if documented else "Low"
+        return FileResult(
+            source_id=candidate.source.source_id,
+            unc_path=candidate.source.unc_path,
+            file_identifier=identifier,
+            file_path=path,
+            file_name=os.path.basename(path),
+            relative_path=candidate.relative_path,
+            extension=extension,
+            file_category="DocumentedOffice" if documented else "OOXMLVariant",
+            support_status=support_status,
+            file_size_bytes=size,
+            file_size_mb=round(size / 1024 / 1024, 4),
+            modified_time=modified_iso(stat_result),
+            processing_status=processing_status,
+            transaction_confidence=confidence,
+            measured_pages_or_images=media_count,
+            gross_candidate_transactions=gross_upper,
+            planning_transactions=len(unique_planning_hashes),
+            known_eligible_items=known_eligible,
+            assumed_eligible_items=assumed_eligible,
+            unknown_graphics_items=unknown_graphics,
+            known_ineligible_items=known_ineligible,
+            embedded_media_parts=media_count,
+            unique_embedded_images_in_document=len(unique_planning_hashes),
+            duplicate_embedded_occurrences_in_document=duplicate_occurrences,
+            width_pixels=max(widths) if widths else None,
+            height_pixels=max(heights) if heights else None,
+            image_frames=None,
+            dimension_status="PerEmbeddedImage",
+            exception_category="",
+            raw_exception="",
+            processing_seconds=round(time.perf_counter() - started, 4),
+            notes="; ".join(notes) if notes else ("No embedded media found" if media_count == 0 else "Embedded images inspected from OOXML media parts"),
+        ), hash_items
+    except zipfile.BadZipFile as exc:
+        return FileResult(
+            source_id=candidate.source.source_id,
+            unc_path=candidate.source.unc_path,
+            file_identifier=identifier,
+            file_path=path,
+            file_name=os.path.basename(path),
+            relative_path=candidate.relative_path,
+            extension=extension,
+            file_category="DocumentedOffice" if documented else "OOXMLVariant",
+            support_status=support_status,
+            file_size_bytes=size,
+            file_size_mb=round(size / 1024 / 1024, 4),
+            modified_time=modified_iso(stat_result),
+            processing_status="Exception",
+            transaction_confidence="None",
+            measured_pages_or_images=0,
+            gross_candidate_transactions=0,
+            planning_transactions=0,
+            known_eligible_items=0,
+            assumed_eligible_items=0,
+            unknown_graphics_items=0,
+            known_ineligible_items=0,
+            embedded_media_parts=0,
+            unique_embedded_images_in_document=0,
+            duplicate_embedded_occurrences_in_document=0,
+            width_pixels=None,
+            height_pixels=None,
+            image_frames=None,
+            dimension_status="Unavailable",
+            exception_category="InvalidOfficePackage",
+            raw_exception=f"{type(exc).__name__}: {exc}",
+            processing_seconds=round(time.perf_counter() - started, 4),
+            notes="File extension indicates OOXML, but the file is not a readable ZIP package",
+        ), []
+    except PermissionError as exc:
+        category = "AccessDenied"
+        error_text = f"{type(exc).__name__}: {exc}"
+    except FileNotFoundError as exc:
+        category = "MissingFile"
+        error_text = f"{type(exc).__name__}: {exc}"
+    except Exception as exc:
+        category = "OfficeInspectionFailure"
+        error_text = f"{type(exc).__name__}: {exc}"
+    return FileResult(
+        source_id=candidate.source.source_id,
+        unc_path=candidate.source.unc_path,
+        file_identifier=identifier,
+        file_path=path,
+        file_name=os.path.basename(path),
+        relative_path=candidate.relative_path,
+        extension=extension,
+        file_category="DocumentedOffice" if documented else "OOXMLVariant",
+        support_status=support_status,
+        file_size_bytes=size,
+        file_size_mb=round(size / 1024 / 1024, 4),
+        modified_time=modified_iso(stat_result),
+        processing_status="Exception",
+        transaction_confidence="None",
+        measured_pages_or_images=0,
+        gross_candidate_transactions=0,
+        planning_transactions=0,
+        known_eligible_items=0,
+        assumed_eligible_items=0,
+        unknown_graphics_items=0,
+        known_ineligible_items=0,
+        embedded_media_parts=0,
+        unique_embedded_images_in_document=0,
+        duplicate_embedded_occurrences_in_document=0,
+        width_pixels=None,
+        height_pixels=None,
+        image_frames=None,
+        dimension_status="Unavailable",
+        exception_category=category,
+        raw_exception=error_text,
+        processing_seconds=round(time.perf_counter() - started, 4),
+        notes="Office package could not be inspected",
+    ), []
+
+
+def process_candidate(candidate: Candidate) -> Tuple[FileResult, List[Tuple[str, int, str, str]]]:
+    started = time.perf_counter()
+    try:
+        stat_result = safe_stat(candidate.file_path)
+        if candidate.category == "StandaloneImage":
+            return inspect_standalone_image(candidate, stat_result, started)
+        return inspect_office(candidate, stat_result, started)
+    except PermissionError as exc:
+        category = "AccessDenied"
+    except FileNotFoundError as exc:
+        category = "MissingFile"
+    except OSError as exc:
+        category = "FileSystemError"
+    except Exception as exc:
+        category = "UnexpectedProcessingFailure"
+    identifier = file_identifier(candidate.file_path)
+    return FileResult(
+        source_id=candidate.source.source_id,
+        unc_path=candidate.source.unc_path,
+        file_identifier=identifier,
+        file_path=candidate.file_path,
+        file_name=os.path.basename(candidate.file_path),
+        relative_path=candidate.relative_path,
+        extension=candidate.extension,
+        file_category=candidate.category,
+        support_status="Unknown",
+        file_size_bytes=0,
+        file_size_mb=0,
+        modified_time="",
+        processing_status="Exception",
+        transaction_confidence="None",
+        measured_pages_or_images=0,
+        gross_candidate_transactions=0,
+        planning_transactions=0,
+        known_eligible_items=0,
+        assumed_eligible_items=0,
+        unknown_graphics_items=0,
+        known_ineligible_items=0,
+        embedded_media_parts=0,
+        unique_embedded_images_in_document=0,
+        duplicate_embedded_occurrences_in_document=0,
+        width_pixels=None,
+        height_pixels=None,
+        image_frames=None,
+        dimension_status="Unavailable",
+        exception_category=category,
+        raw_exception=f"{type(exc).__name__}: {exc}",
+        processing_seconds=round(time.perf_counter() - started, 4),
+        notes="Candidate file could not be accessed",
+    ), []
+
+
+def scan_sources(
+    sources: Sequence[Source],
+    args: argparse.Namespace,
+    counters: Counters,
+    dedup_store: DedupStore,
+) -> Tuple[List[FileResult], List[ExceptionRecord], List[Dict[str, Any]], pd.DataFrame, float]:
+    candidate_queue: queue.Queue[Optional[Candidate]] = queue.Queue(maxsize=args.queue_size)
+    source_queue: queue.Queue[Source] = queue.Queue()
+    for source in sources:
+        source_queue.put(source)
+
+    results: List[FileResult] = []
+    exceptions: List[ExceptionRecord] = []
+    source_errors: List[Dict[str, Any]] = []
+    results_lock = threading.Lock()
+    seen_paths: set[str] = set()
+    seen_lock = threading.Lock()
+    inflight_lock = threading.Lock()
+    inflight = 0
+    stop_event = threading.Event()
+    pipeline_rows: List[Dict[str, Any]] = []
+    pipeline_start = time.perf_counter()
+
+    def canonical(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    def walk_error(error: OSError, source: Source) -> None:
+        with results_lock:
+            source_errors.append(
+                {
+                    "SourceId": source.source_id,
+                    "UNCPath": source.unc_path,
+                    "Path": getattr(error, "filename", "") or "",
+                    "ExceptionType": type(error).__name__,
+                    "RawException": str(error),
+                }
+            )
+
+    def enumerate_worker() -> None:
+        while True:
+            try:
+                source = source_queue.get_nowait()
+            except queue.Empty:
+                return
+            with counters.lock:
+                counters.sources_active += 1
+            logging.info("Enumerating %s", source.unc_path)
+            try:
+                if not os.path.exists(source.unc_path):
+                    with results_lock:
+                        source_errors.append(
+                            {
+                                "SourceId": source.source_id,
+                                "UNCPath": source.unc_path,
+                                "Path": source.unc_path,
+                                "ExceptionType": "SourceNotFound",
+                                "RawException": "Source path does not exist or is not accessible",
+                            }
+                        )
+                    continue
+                for root, _directories, files in os.walk(
+                    source.unc_path,
+                    onerror=lambda error, src=source: walk_error(error, src),
+                    followlinks=False,
+                ):
+                    if stop_event.is_set():
+                        break
+                    for name in files:
+                        path = os.path.join(root, name)
+                        extension = Path(name).suffix.lower()
+                        category = classify_extension(extension)
+                        try:
+                            size = int(os.path.getsize(path))
+                        except OSError:
+                            size = 0
+                        is_candidate = category in {"DocumentedOffice", "OOXMLVariant", "StandaloneImage"}
+                        normalized = canonical(path)
+                        with seen_lock:
+                            if normalized in seen_paths:
+                                with counters.lock:
+                                    counters.overlapping_source_duplicates += 1
+                                continue
+                            seen_paths.add(normalized)
+                        counters.record_file(extension, size, category, is_candidate)
+                        if not is_candidate:
+                            continue
+                        try:
+                            relative = os.path.relpath(path, source.unc_path)
+                        except Exception:
+                            relative = name
+                        candidate_queue.put(
+                            Candidate(
+                                source=source,
+                                file_path=path,
+                                relative_path=relative,
+                                extension=extension,
+                                category=category,
+                            )
+                        )
+            finally:
+                with counters.lock:
+                    counters.sources_active -= 1
+                    counters.sources_completed += 1
+                source_queue.task_done()
+
+    def make_processor_exception_result(candidate: Candidate, exc: BaseException, started: float) -> FileResult:
+        try:
+            stat_result = safe_stat(candidate.file_path)
+            size = int(stat_result.st_size)
+            modified = modified_iso(stat_result)
+        except Exception:
+            size = 0
+            modified = ""
+        return FileResult(
+            source_id=candidate.source.source_id,
+            unc_path=candidate.source.unc_path,
+            file_identifier=file_identifier(candidate.file_path),
+            file_path=candidate.file_path,
+            file_name=os.path.basename(candidate.file_path),
+            relative_path=candidate.relative_path,
+            extension=candidate.extension,
+            file_category=candidate.category,
+            support_status="Unknown",
+            file_size_bytes=size,
+            file_size_mb=round(size / 1024 / 1024, 4),
+            modified_time=modified,
+            processing_status="Exception",
+            transaction_confidence="None",
+            measured_pages_or_images=0,
+            gross_candidate_transactions=0,
+            planning_transactions=0,
+            known_eligible_items=0,
+            assumed_eligible_items=0,
+            unknown_graphics_items=0,
+            known_ineligible_items=0,
+            embedded_media_parts=0,
+            unique_embedded_images_in_document=0,
+            duplicate_embedded_occurrences_in_document=0,
+            width_pixels=None,
+            height_pixels=None,
+            image_frames=None,
+            dimension_status="Unavailable",
+            exception_category="ProcessorUnhandledFailure",
+            raw_exception=f"{type(exc).__name__}: {exc}",
+            processing_seconds=round(time.perf_counter() - started, 4),
+            notes="An unexpected processor-stage failure was captured; the worker continued with the next file",
+        )
+
+    def append_result(result: FileResult) -> None:
+        with results_lock:
+            results.append(result)
+            if result.processing_status == "Exception" or result.exception_category:
+                exceptions.append(
+                    ExceptionRecord(
+                        source_id=result.source_id,
+                        unc_path=result.unc_path,
+                        file_identifier=result.file_identifier,
+                        file_path=result.file_path,
+                        file_name=result.file_name,
+                        extension=result.extension,
+                        exception_category=result.exception_category,
+                        exception_type=result.exception_category or "ProcessingException",
+                        raw_exception=result.raw_exception,
+                    )
+                )
+
+    def processor_worker(worker_number: int, restarted: bool = False) -> None:
+        nonlocal inflight
+        counters.processor_started(restarted=restarted)
+        thread_failed = False
+        try:
+            while True:
+                candidate = candidate_queue.get()
+                if candidate is None:
+                    candidate_queue.task_done()
+                    return
+                started = time.perf_counter()
+                with inflight_lock:
+                    inflight += 1
+                    current_inflight = inflight
+                counters.set_queue(candidate_queue.qsize(), candidate_queue.maxsize, current_inflight)
+                try:
+                    result, hash_items = process_candidate(candidate)
+                    if hash_items:
+                        dedup_ok, dedup_error = dedup_store.add_document(
+                            hash_items,
+                            documented=result.file_category == "DocumentedOffice",
+                            source_id=result.source_id,
+                            file_identifier=result.file_identifier,
+                        )
+                        if not dedup_ok:
+                            store_failures = int(dedup_store.status().get("write_failures", 0))
+                            recorded_failures = int(counters.snapshot().get("dedup_write_failures", 0))
+                            if store_failures > recorded_failures:
+                                counters.record_dedup_write_failure()
+                                result.notes = (
+                                    f"{result.notes}; corpus deduplication write unavailable: {dedup_error}"
+                                ).strip("; ")
+                                with results_lock:
+                                    exceptions.append(
+                                        ExceptionRecord(
+                                            source_id=result.source_id,
+                                            unc_path=result.unc_path,
+                                            file_identifier=result.file_identifier,
+                                            file_path=result.file_path,
+                                            file_name=result.file_name,
+                                            extension=result.extension,
+                                            exception_category="DedupStoreWriteFailure",
+                                            exception_type="DedupStoreWriteFailure",
+                                            raw_exception=dedup_error,
+                                        )
+                                    )
+                                logging.error(
+                                    "Embedded-image deduplication write failed for %s; continuing with per-document counts: %s",
+                                    candidate.file_path,
+                                    dedup_error,
+                                )
+                    append_result(result)
+                except BaseException as exc:
+                    counters.record_processor_item_failure()
+                    logging.exception(
+                        "Processor %s encountered an unhandled error for %s; recording an exception and continuing",
+                        worker_number,
+                        candidate.file_path,
+                    )
+                    append_result(make_processor_exception_result(candidate, exc, started))
+                finally:
+                    counters.record_processed()
+                    with inflight_lock:
+                        inflight -= 1
+                        current_inflight = inflight
+                    counters.set_queue(candidate_queue.qsize(), candidate_queue.maxsize, current_inflight)
+                    candidate_queue.task_done()
+        except BaseException:
+            thread_failed = True
+            logging.exception("Processor thread %s terminated unexpectedly", worker_number)
+        finally:
+            counters.processor_stopped(failed=thread_failed)
+
+    enumerators = [threading.Thread(target=enumerate_worker, name=f"Enum-{i+1}", daemon=True) for i in range(min(args.max_enumerators, max(len(sources), 1)))]
+    processors: List[threading.Thread] = []
+    processor_sequence = 0
+
+    def start_processor(restarted: bool = False) -> None:
+        nonlocal processor_sequence
+        processor_sequence += 1
+        thread = threading.Thread(
+            target=processor_worker,
+            args=(processor_sequence, restarted),
+            name=f"Proc-{processor_sequence}",
+            daemon=True,
+        )
+        processors.append(thread)
+        thread.start()
+
+    for _ in range(args.max_processors):
+        start_processor(restarted=False)
+    for thread in enumerators:
+        thread.start()
+
+    last_log = 0.0
+    last_stall_warning = 0.0
+    while any(thread.is_alive() for thread in enumerators) or candidate_queue.unfinished_tasks > 0:
+        depth = candidate_queue.qsize()
+        alive_processors = sum(1 for thread in processors if thread.is_alive())
+        restart_count = counters.snapshot()["processor_restarts"]
+        if candidate_queue.unfinished_tasks > 0 and alive_processors < args.max_processors:
+            missing = args.max_processors - alive_processors
+            available_restarts = max(args.max_processor_restarts - int(restart_count), 0)
+            for _ in range(min(missing, available_restarts)):
+                logging.warning("Replacing an exited processor thread; alive=%s configured=%s", alive_processors, args.max_processors)
+                start_processor(restarted=True)
+                alive_processors += 1
+        if candidate_queue.unfinished_tasks > 0 and alive_processors == 0 and int(restart_count) >= args.max_processor_restarts:
+            raise RuntimeError("All processor threads exited and the configured processor restart limit was reached")
+        with inflight_lock:
+            current_inflight = inflight
+        counters.set_queue(depth, candidate_queue.maxsize, current_inflight)
+        now = time.perf_counter()
+        elapsed = now - pipeline_start
+        if now - last_log >= args.log_sample_seconds:
+            snap = counters.snapshot()
+            row = {
+                "Timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+                "SecondsSinceStart": round(elapsed, 2),
+                "QueueDepth": depth,
+                "QueueCapacity": candidate_queue.maxsize,
+                "QueueUtilizationPct": round(depth / candidate_queue.maxsize * 100, 2) if candidate_queue.maxsize else 0,
+                "QueueDepthPeak": snap["queue_peak"],
+                "EnumeratorsConfigured": len(enumerators),
+                "EnumeratorsActive": snap["sources_active"],
+                "ProcessorsConfigured": args.max_processors,
+                "ProcessorsAlive": snap["processor_threads_alive"],
+                "ProcessorUnhandledItemFailures": snap["processor_unhandled_item_failures"],
+                "ProcessorThreadFailures": snap["processor_thread_failures"],
+                "ProcessorRestarts": snap["processor_restarts"],
+                "DedupWriteFailures": snap["dedup_write_failures"],
+                "SecondsSinceLastProcessed": round(now - snap["last_processed_time"], 1) if snap.get("last_processed_time") else "",
+                "ProcessorsInFlight": current_inflight,
+                "SourcesCompleted": snap["sources_completed"],
+                "SourcesTotal": len(sources),
+                "FilesEnumerated": snap["total_files"],
+                "CandidateFilesDiscovered": snap["candidates_discovered"],
+                "CandidateFilesProcessed": snap["candidates_processed"],
+            }
+            pipeline_rows.append(row)
+            logging.info(
+                "Pipeline sample queue=%s/%s (%.1f%%) enumerators_active=%s processors_alive=%s processors_inflight=%s sources=%s/%s files=%s candidates=%s processed=%s restarts=%s worker_errors=%s dedup_errors=%s last_progress_s=%s",
+                depth,
+                candidate_queue.maxsize,
+                row["QueueUtilizationPct"],
+                snap["sources_active"],
+                snap["processor_threads_alive"],
+                current_inflight,
+                snap["sources_completed"],
+                len(sources),
+                snap["total_files"],
+                snap["candidates_discovered"],
+                snap["candidates_processed"],
+                snap["processor_restarts"],
+                snap["processor_unhandled_item_failures"] + snap["processor_thread_failures"],
+                snap["dedup_write_failures"],
+                row["SecondsSinceLastProcessed"],
+            )
+            last_log = now
+        snap = counters.snapshot()
+        last_processed = snap.get("last_processed_time")
+        stalled_for = now - last_processed if last_processed else elapsed
+        if depth > 0 and stalled_for >= args.stall_warning_seconds and now - last_stall_warning >= args.stall_warning_seconds:
+            logging.warning(
+                "No candidate has completed for %.1f seconds while queue depth is %s; processors_alive=%s processors_inflight=%s",
+                stalled_for,
+                depth,
+                snap["processor_threads_alive"],
+                current_inflight,
+            )
+            last_stall_warning = now
+        time.sleep(0.2)
+
+    for thread in enumerators:
+        thread.join()
+    live_processors = [thread for thread in processors if thread.is_alive()]
+    for _ in live_processors:
+        candidate_queue.put(None)
+    candidate_queue.join()
+    for thread in processors:
+        thread.join(timeout=10)
+    snap = counters.snapshot()
+    pipeline_rows.append(
+        {
+            "Timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+            "SecondsSinceStart": round(time.perf_counter() - pipeline_start, 2),
+            "QueueDepth": 0,
+            "QueueCapacity": candidate_queue.maxsize,
+            "QueueUtilizationPct": 0,
+            "QueueDepthPeak": snap["queue_peak"],
+            "EnumeratorsConfigured": len(enumerators),
+            "EnumeratorsActive": 0,
+            "ProcessorsConfigured": args.max_processors,
+            "ProcessorsAlive": snap["processor_threads_alive"],
+            "ProcessorUnhandledItemFailures": snap["processor_unhandled_item_failures"],
+            "ProcessorThreadFailures": snap["processor_thread_failures"],
+            "ProcessorRestarts": snap["processor_restarts"],
+            "DedupWriteFailures": snap["dedup_write_failures"],
+            "SecondsSinceLastProcessed": round(time.perf_counter() - snap["last_processed_time"], 1) if snap.get("last_processed_time") else "",
+            "ProcessorsInFlight": 0,
+            "SourcesCompleted": snap["sources_completed"],
+            "SourcesTotal": len(sources),
+            "FilesEnumerated": snap["total_files"],
+            "CandidateFilesDiscovered": snap["candidates_discovered"],
+            "CandidateFilesProcessed": snap["candidates_processed"],
+        }
+    )
+    return results, exceptions, source_errors, pd.DataFrame(pipeline_rows), pipeline_start
+
+
+def size_band(size_bytes: int) -> str:
+    mb = size_bytes / 1024 / 1024
+    if mb < 1:
+        return "<1 MB"
+    if mb < 10:
+        return "1-10 MB"
+    return "10-50 MB"
+
+
+def apply_tiff_estimates(detail: pd.DataFrame) -> pd.DataFrame:
+    if detail.empty:
+        return detail
+    output = detail.copy()
+    output["SizeBand"] = output["file_size_bytes"].fillna(0).astype(int).map(size_band)
+    measured = output[
+        (output["extension"].isin([".tif", ".tiff"]))
+        & (output["processing_status"] == "Measured")
+        & (output["planning_transactions"] > 0)
+    ]
+    targets = output[
+        (output["extension"].isin([".tif", ".tiff"]))
+        & (output["processing_status"] == "NeedsTIFFPageEstimate")
+    ]
+    if targets.empty:
+        return output
+    global_values = measured["planning_transactions"].astype(float).tolist()
+    global_mean = sum(global_values) / len(global_values) if global_values else 1.0
+    global_max = max(global_values) if global_values else 1.0
+    for index, row in targets.iterrows():
+        same_source_band = measured[
+            (measured["source_id"] == row["source_id"]) & (measured["SizeBand"] == row["SizeBand"])
+        ]
+        same_band = measured[measured["SizeBand"] == row["SizeBand"]]
+        if len(same_source_band) >= 3:
+            cohort = same_source_band
+            method = "Same source and size band"
+            confidence = "Medium"
+        elif len(same_band) >= 3:
+            cohort = same_band
+            method = "Same size band across sources"
+            confidence = "Low"
+        elif not measured.empty:
+            cohort = measured
+            method = "All readable TIFF files"
+            confidence = "Low"
+        else:
+            cohort = pd.DataFrame()
+            method = "Default one-page TIFF assumption"
+            confidence = "Low"
+        if cohort.empty:
+            planning = 1
+            upper = 1
+            sample_size = 0
+        else:
+            planning = max(1, int(round(float(cohort["planning_transactions"].mean()))))
+            upper = max(planning, int(cohort["planning_transactions"].max()))
+            sample_size = len(cohort)
+        output.at[index, "planning_transactions"] = planning
+        output.at[index, "gross_candidate_transactions"] = upper
+        output.at[index, "assumed_eligible_items"] = planning
+        output.at[index, "transaction_confidence"] = confidence
+        output.at[index, "processing_status"] = "EstimatedTIFFPages"
+        output.at[index, "notes"] = f"{method}; sample size={sample_size}; planning pages={planning}; conservative pages={upper}"
+    return output
+
+
+def apply_office_exception_estimates(detail: pd.DataFrame) -> pd.DataFrame:
+    """Estimate embedded-image exposure for Office packages that cannot be opened.
+
+    The estimate uses arithmetic averages from successfully inspected comparable
+    Office files. It never alters the source file and preserves the exception
+    category so the estimate remains visibly distinct from a measured count.
+    """
+    if detail.empty:
+        return detail
+    output = detail.copy()
+    if "SizeBand" not in output:
+        output["SizeBand"] = output["file_size_bytes"].fillna(0).astype(int).map(size_band)
+    measured = output[
+        output["file_category"].isin(["DocumentedOffice", "OOXMLVariant"])
+        & (output["processing_status"] == "Measured")
+    ]
+    targets = output[
+        output["file_category"].isin(["DocumentedOffice", "OOXMLVariant"])
+        & (output["processing_status"] == "Exception")
+    ]
+    if targets.empty:
+        return output
+    for index, row in targets.iterrows():
+        same_source_extension_band = measured[
+            (measured["source_id"] == row["source_id"])
+            & (measured["extension"] == row["extension"])
+            & (measured["SizeBand"] == row["SizeBand"])
+        ]
+        same_extension_band = measured[
+            (measured["extension"] == row["extension"])
+            & (measured["SizeBand"] == row["SizeBand"])
+        ]
+        same_extension = measured[measured["extension"] == row["extension"]]
+        same_category = measured[measured["file_category"] == row["file_category"]]
+        if len(same_source_extension_band) >= 3:
+            cohort = same_source_extension_band
+            method = "Same source, extension, and size band"
+            confidence = "Medium"
+        elif len(same_extension_band) >= 3:
+            cohort = same_extension_band
+            method = "Same extension and size band across sources"
+            confidence = "Low"
+        elif not same_extension.empty:
+            cohort = same_extension
+            method = "Same Office extension"
+            confidence = "Low"
+        elif not same_category.empty:
+            cohort = same_category
+            method = "Same Office support category"
+            confidence = "Low"
+        else:
+            cohort = pd.DataFrame()
+            method = "No comparable successfully inspected Office files"
+            confidence = "None"
+        if cohort.empty:
+            output.at[index, "notes"] = f"{row.get('notes', '')}; {method}; no transaction estimate applied".strip("; ")
+            continue
+        planning = max(0, int(round(float(cohort["planning_transactions"].mean()))))
+        upper = max(planning, int(cohort["gross_candidate_transactions"].max()))
+        output.at[index, "planning_transactions"] = planning
+        output.at[index, "gross_candidate_transactions"] = upper
+        output.at[index, "assumed_eligible_items"] = planning
+        output.at[index, "processing_status"] = "EstimatedOfficeImages"
+        output.at[index, "transaction_confidence"] = confidence
+        output.at[index, "notes"] = (
+            f"{method}; sample size={len(cohort)}; planning embedded images={planning}; "
+            f"conservative embedded images={upper}; original exception retained: {row.get('exception_category', '')}"
+        )
+    return output
+
+
+def enrich_with_sources(frame: pd.DataFrame, sources: Sequence[Source]) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    source_frame = pd.DataFrame([asdict(source) for source in sources])
+    return frame.merge(source_frame, on=["source_id", "unc_path"], how="left")
+
+
+def inventory_frame(counters: Counters) -> pd.DataFrame:
+    snap = counters.snapshot()
+    rows = []
+    for extension, count in snap["extension_counts"].items():
+        category = classify_extension(extension) if extension != "[no extension]" else "Other"
+        rows.append(
+            {
+                "Extension": extension,
+                "FileCategory": category,
+                "FileCount": int(count),
+                "TotalSizeGB": round(int(snap["extension_bytes"].get(extension, 0)) / 1024 / 1024 / 1024, 4),
+                "OCRCostScannerTreatment": {
+                    "DocumentedOffice": "Embedded images inspected and included in documented Office scenarios",
+                    "OOXMLVariant": "Embedded images inspected but reported as unverified exposure",
+                    "StandaloneImage": "Included using image/file or TIFF-page transaction rules",
+                    "LegacyOffice": "Inventory only; embedded-image OCR is not documented for this format",
+                    "PDFDelegated": "Delegated to the Purview PDF Readiness Scanner",
+                    "Other": "Inventory only; no OCR transaction estimate",
+                }.get(category, "Inventory only"),
+            }
+        )
+    return pd.DataFrame(rows).sort_values(["FileCategory", "FileCount"], ascending=[True, False]) if rows else pd.DataFrame()
+
+
+def sum_int(frame: pd.DataFrame, column: str, mask: Optional[pd.Series] = None) -> int:
+    if frame.empty or column not in frame:
+        return 0
+    selected = frame.loc[mask, column] if mask is not None else frame[column]
+    return int(pd.to_numeric(selected, errors="coerce").fillna(0).sum())
+
+
+def load_pdf_exposure(pdf_workbook: Optional[Path]) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+    if not pdf_workbook:
+        return pd.DataFrame(), pd.DataFrame(), {}
+    if not pdf_workbook.exists():
+        raise FileNotFoundError(f"PDF workbook not found: {pdf_workbook}")
+    exposure = pd.read_excel(pdf_workbook, sheet_name="Purview OCR Exposure", engine="openpyxl")
+    try:
+        team = pd.read_excel(pdf_workbook, sheet_name="Team OCR Exposure", engine="openpyxl")
+    except Exception:
+        team = pd.DataFrame()
+    values: Dict[str, Any] = {}
+    if not exposure.empty and "Scenario" in exposure:
+        scenario_map = exposure.set_index("Scenario")
+        for scenario in ["Combined Expected Remediation", "Combined Maximum Exposure", "Image-Based Exposure (Measured)"]:
+            if scenario in scenario_map.index:
+                row = scenario_map.loc[scenario]
+                if isinstance(row, pd.DataFrame):
+                    row = row.iloc[0]
+                values[scenario] = int(row.get("EstimatedOCRTransactions", 0) or 0)
+    return exposure, team, values
+
+
+def cost_summary(
+    detail: pd.DataFrame,
+    dedup_store: DedupStore,
+    cost: float,
+    pdf_values: Dict[str, Any],
+    included_monthly_capacity: int = 0,
+    migration_months: int = 1,
+) -> pd.DataFrame:
+    documented = detail[detail["file_category"] == "DocumentedOffice"] if not detail.empty else pd.DataFrame()
+    variants = detail[detail["file_category"] == "OOXMLVariant"] if not detail.empty else pd.DataFrame()
+    images = detail[detail["file_category"] == "StandaloneImage"] if not detail.empty else pd.DataFrame()
+
+    standalone_planning = sum_int(images, "planning_transactions")
+    standalone_upper = sum_int(images, "gross_candidate_transactions")
+    office_planning = sum_int(documented, "planning_transactions")
+    office_gross = sum_int(documented, "gross_candidate_transactions")
+    dedup_status = dedup_store.status()
+    if dedup_status["healthy"]:
+        office_global_unique = dedup_store.unique_count(documented=True, include_unknown=False)
+        office_global_upper = dedup_store.unique_count(documented=True, include_unknown=True)
+        corpus_lower_note = "Unique eligible image bytes across all DOCX/PPTX/XLSX files; useful lower bound, not a guaranteed billing scope"
+        corpus_unknown_note = "Unique image/graphic bytes across the corpus, including formats whose OCR eligibility could not be verified"
+    else:
+        # Do not present a partial SQLite population as a valid lower bound.
+        office_global_unique = office_planning
+        office_global_upper = office_gross
+        corpus_lower_note = f"Corpus deduplication unavailable ({dedup_status['last_error']}); document-deduplicated planning count substituted"
+        corpus_unknown_note = f"Corpus deduplication unavailable ({dedup_status['last_error']}); gross documented Office count substituted"
+    variant_planning = sum_int(variants, "planning_transactions")
+    variant_upper = sum_int(variants, "gross_candidate_transactions")
+
+    non_pdf_lower = standalone_planning + office_global_unique
+    non_pdf_planning = standalone_planning + office_planning
+    non_pdf_upper = standalone_upper + office_gross
+    non_pdf_planning_with_variants = non_pdf_planning + variant_planning
+    non_pdf_maximum_with_variants = non_pdf_upper + variant_upper
+    pdf_expected = int(pdf_values.get("Combined Expected Remediation", 0) or 0)
+    pdf_maximum = int(pdf_values.get("Combined Maximum Exposure", 0) or 0)
+    pdf_measured_images = int(pdf_values.get("Image-Based Exposure (Measured)", 0) or 0)
+
+    rows = [
+        ("Standalone images - planning", len(images), standalone_planning, "Measured one transaction per supported image; TIFF by measured or cohort-estimated page count"),
+        ("Standalone images - conservative", len(images), standalone_upper, "Same as planning except unreadable TIFF uses the maximum page count from its comparison cohort"),
+        ("Documented Office - corpus deduplicated lower bound", len(documented), office_global_unique, corpus_lower_note),
+        ("Documented Office - document deduplicated planning", len(documented), office_planning, "Unique eligible image bytes within each DOCX/PPTX/XLSX file"),
+        ("Documented Office - gross conservative", len(documented), office_gross, "All eligible, assumed eligible, and unknown embedded graphic occurrences with no de-duplication credit"),
+        ("Documented Office - corpus unique including unknown graphics", len(documented), office_global_upper, corpus_unknown_note),
+        ("Unverified OOXML variants - planning exposure", len(variants), variant_planning, "Embedded images measured in macro-enabled/template variants; not included in documented baseline"),
+        ("Unverified OOXML variants - conservative exposure", len(variants), variant_upper, "Gross embedded graphic exposure in unverified OOXML variants"),
+        ("Non-PDF lower bound", len(images) + len(documented), non_pdf_lower, "Standalone image estimate plus corpus-deduplicated documented Office images"),
+        ("Non-PDF planning estimate", len(images) + len(documented), non_pdf_planning, "Standalone image estimate plus document-deduplicated documented Office images"),
+        ("Non-PDF conservative documented estimate", len(images) + len(documented), non_pdf_upper, "Standalone conservative estimate plus gross documented Office embedded-image exposure"),
+        ("Non-PDF planning including unverified OOXML", len(images) + len(documented) + len(variants), non_pdf_planning_with_variants, "Non-PDF planning estimate plus separately measured unverified OOXML variant exposure"),
+        ("Non-PDF maximum including unverified OOXML", len(images) + len(documented) + len(variants), non_pdf_maximum_with_variants, "Documented conservative estimate plus gross unverified OOXML variant exposure"),
+    ]
+    combined_planning = non_pdf_planning + pdf_expected
+    combined_conservative = non_pdf_upper + pdf_maximum
+    combined_planning_with_variants = non_pdf_planning_with_variants + pdf_expected
+    combined_maximum_with_variants = non_pdf_maximum_with_variants + pdf_maximum
+    if pdf_values:
+        rows.extend(
+            [
+                ("Imported PDF measured image exposure", 0, pdf_measured_images, "Imported from the PDF scanner workbook"),
+                ("Imported PDF expected remediation", 0, pdf_expected, "Imported Combined Expected Remediation from the PDF scanner workbook"),
+                ("Imported PDF maximum exposure", 0, pdf_maximum, "Imported Combined Maximum Exposure from the PDF scanner workbook"),
+                ("Combined migration planning estimate", 0, combined_planning, "Non-PDF planning estimate plus imported PDF expected remediation"),
+                ("Combined migration conservative documented estimate", 0, combined_conservative, "Non-PDF documented conservative estimate plus imported PDF maximum exposure"),
+                ("Combined migration planning including unverified OOXML", 0, combined_planning_with_variants, "Combined planning estimate plus unverified OOXML variant exposure"),
+                ("Combined migration maximum including unverified OOXML", 0, combined_maximum_with_variants, "Combined documented conservative estimate plus gross unverified OOXML variant exposure"),
+            ]
+        )
+    included_capacity = max(int(included_monthly_capacity), 0) * max(int(migration_months), 1)
+    if included_capacity > 0:
+        if pdf_values:
+            rows.extend(
+                [
+                    ("Combined planning after supplied included capacity", 0, max(0, combined_planning - included_capacity), f"Planning estimate less {included_capacity:,} supplied included transactions across {migration_months} month(s); assumes capacity is unused by other OCR activity"),
+                    ("Combined maximum including unverified after supplied capacity", 0, max(0, combined_maximum_with_variants - included_capacity), f"Maximum including unverified OOXML less {included_capacity:,} supplied included transactions across {migration_months} month(s); assumes capacity is unused by other OCR activity"),
+                ]
+            )
+        else:
+            rows.extend(
+                [
+                    ("Non-PDF planning after supplied included capacity", 0, max(0, non_pdf_planning - included_capacity), f"Planning estimate less {included_capacity:,} supplied included transactions across {migration_months} month(s); assumes capacity is unused by other OCR activity"),
+                    ("Non-PDF maximum including unverified after supplied capacity", 0, max(0, non_pdf_maximum_with_variants - included_capacity), f"Maximum including unverified OOXML less {included_capacity:,} supplied included transactions across {migration_months} month(s); assumes capacity is unused by other OCR activity"),
+                ]
+            )
+    output_rows = []
+    for scenario, files, transactions, basis in rows:
+        output_rows.append(
+            {
+                "Scenario": scenario,
+                "CandidateFiles": int(files),
+                "EstimatedOCRTransactions": int(transactions),
+                "EstimatedCostUSD": round(float(transactions) * cost, 4),
+                "OCRTransactionCostUSD": cost,
+                "Basis": basis,
+            }
+        )
+    return pd.DataFrame(output_rows)
+
+
+def team_summary(
+    detail: pd.DataFrame,
+    sources: Sequence[Source],
+    cost: float,
+    pdf_team: pd.DataFrame,
+) -> pd.DataFrame:
+    if detail.empty:
+        return pd.DataFrame()
+    enriched = enrich_with_sources(detail, sources)
+    rows: List[Dict[str, Any]] = []
+    for _, row in enriched.iterrows():
+        teams = {str(row.get("team_1", "")).strip(), str(row.get("team_2", "")).strip()} - {""}
+        for team in teams:
+            item = row.to_dict()
+            item["Team"] = team
+            rows.append(item)
+    if not rows:
+        return pd.DataFrame()
+    expanded = pd.DataFrame(rows)
+    output: List[Dict[str, Any]] = []
+    pdf_lookup: Dict[str, Dict[str, Any]] = {}
+    if not pdf_team.empty and "Team" in pdf_team:
+        for _, row in pdf_team.iterrows():
+            pdf_lookup[str(row["Team"])] = row.to_dict()
+    for team, group in expanded.groupby("Team"):
+        images = group[group["file_category"] == "StandaloneImage"]
+        office = group[group["file_category"] == "DocumentedOffice"]
+        variants = group[group["file_category"] == "OOXMLVariant"]
+        non_pdf_planning = sum_int(images, "planning_transactions") + sum_int(office, "planning_transactions")
+        non_pdf_upper = sum_int(images, "gross_candidate_transactions") + sum_int(office, "gross_candidate_transactions")
+        pdf_row = pdf_lookup.get(str(team), {})
+        pdf_expected = int(pdf_row.get("CombinedExpectedOCRTransactions", 0) or 0)
+        pdf_maximum = int(pdf_row.get("CombinedMaximumOCRTransactions", 0) or 0)
+        output.append(
+            {
+                "Team": team,
+                "StandaloneImageFiles": len(images),
+                "StandalonePlanningTransactions": sum_int(images, "planning_transactions"),
+                "DocumentedOfficeFiles": len(office),
+                "OfficePlanningTransactions": sum_int(office, "planning_transactions"),
+                "OfficeGrossTransactions": sum_int(office, "gross_candidate_transactions"),
+                "UnverifiedOOXMLFiles": len(variants),
+                "UnverifiedOOXMLPlanningExposure": sum_int(variants, "planning_transactions"),
+                "NonPDFPlanningTransactions": non_pdf_planning,
+                "NonPDFPlanningCostUSD": round(non_pdf_planning * cost, 4),
+                "NonPDFConservativeTransactions": non_pdf_upper,
+                "NonPDFConservativeCostUSD": round(non_pdf_upper * cost, 4),
+                "ImportedPDFExpectedTransactions": pdf_expected,
+                "ImportedPDFMaximumTransactions": pdf_maximum,
+                "CombinedPlanningTransactions": non_pdf_planning + pdf_expected,
+                "CombinedPlanningCostUSD": round((non_pdf_planning + pdf_expected) * cost, 4),
+                "CombinedConservativeTransactions": non_pdf_upper + pdf_maximum,
+                "CombinedConservativeCostUSD": round((non_pdf_upper + pdf_maximum) * cost, 4),
+                "CombinedMaximumIncludingUnverifiedTransactions": non_pdf_upper + sum_int(variants, "gross_candidate_transactions") + pdf_maximum,
+                "CombinedMaximumIncludingUnverifiedCostUSD": round((non_pdf_upper + sum_int(variants, "gross_candidate_transactions") + pdf_maximum) * cost, 4),
+            }
+        )
+    return pd.DataFrame(output).sort_values("CombinedMaximumIncludingUnverifiedCostUSD", ascending=False)
+
+
+def folder_summary(detail: pd.DataFrame, sources: Sequence[Source], cost: float) -> pd.DataFrame:
+    if detail.empty:
+        return pd.DataFrame()
+    enriched = enrich_with_sources(detail, sources)
+    rows: List[Dict[str, Any]] = []
+    for unc_path, group in enriched.groupby("unc_path", dropna=False):
+        images = group[group["file_category"] == "StandaloneImage"]
+        office = group[group["file_category"] == "DocumentedOffice"]
+        variants = group[group["file_category"] == "OOXMLVariant"]
+        planning = sum_int(images, "planning_transactions") + sum_int(office, "planning_transactions")
+        upper = sum_int(images, "gross_candidate_transactions") + sum_int(office, "gross_candidate_transactions")
+        first = group.iloc[0]
+        rows.append(
+            {
+                "UNCPath": unc_path,
+                "Team1": first.get("team_1", ""),
+                "Team2": first.get("team_2", ""),
+                "PrimaryGatekeeper": first.get("gatekeeper_1_name", "") or first.get("gatekeeper_1", ""),
+                "SecondaryGatekeeper": first.get("gatekeeper_2_name", "") or first.get("gatekeeper_2", ""),
+                "CandidateFileCount": len(group),
+                "StandaloneImageFiles": len(images),
+                "DocumentedOfficeFiles": len(office),
+                "UnverifiedOOXMLFiles": len(variants),
+                "EmbeddedMediaParts": sum_int(office, "embedded_media_parts"),
+                "PlanningTransactions": planning,
+                "PlanningCostUSD": round(planning * cost, 4),
+                "ConservativeTransactions": upper,
+                "ConservativeCostUSD": round(upper * cost, 4),
+                "UnverifiedVariantPlanningExposure": sum_int(variants, "planning_transactions"),
+                "MaximumIncludingUnverifiedTransactions": upper + sum_int(variants, "gross_candidate_transactions"),
+                "MaximumIncludingUnverifiedCostUSD": round((upper + sum_int(variants, "gross_candidate_transactions")) * cost, 4),
+                "ExceptionOrEstimateCount": int((group["exception_category"].fillna("").astype(str).str.len() > 0).sum()),
+            }
+        )
+    return pd.DataFrame(rows).sort_values("MaximumIncludingUnverifiedCostUSD", ascending=False)
+
+
+def runtime_statistics(
+    start: dt.datetime,
+    end: dt.datetime,
+    sources: Sequence[Source],
+    detail: pd.DataFrame,
+    counters: Counters,
+    log_path: Path,
+    output_path: Path,
+    resource_summary: Dict[str, Any],
+    pipeline_start: float,
+    cost: float,
+    pdf_workbook: Optional[Path],
+    included_monthly_capacity: int,
+    migration_months: int,
+) -> pd.DataFrame:
+    snap = counters.snapshot()
+    rows: List[Tuple[str, Any]] = [
+        ("ScannerVersion", VERSION),
+        ("StartTime", start.isoformat(timespec="seconds")),
+        ("EndTime", end.isoformat(timespec="seconds")),
+        ("DurationSeconds", round((end - start).total_seconds(), 3)),
+        ("MachineName", socket.gethostname()),
+        ("RunAsUser", getpass.getuser()),
+        ("OperatingSystem", platform.platform()),
+        ("SourceUNCPathCount", len(sources)),
+        ("AllFilesEnumerated", snap["total_files"]),
+        ("AllFilesSizeGB", round(snap["total_bytes"] / 1024 / 1024 / 1024, 4)),
+        ("CandidateFilesDiscovered", snap["candidates_discovered"]),
+        ("CandidateFilesProcessed", snap["candidates_processed"]),
+        ("DocumentedOfficeFiles", int((detail["file_category"] == "DocumentedOffice").sum()) if not detail.empty else 0),
+        ("OOXMLVariantFiles", int((detail["file_category"] == "OOXMLVariant").sum()) if not detail.empty else 0),
+        ("StandaloneImageFiles", int((detail["file_category"] == "StandaloneImage").sum()) if not detail.empty else 0),
+        ("FilesWithExceptionsOrEstimates", int((detail["exception_category"].fillna("").astype(str).str.len() > 0).sum()) if not detail.empty else 0),
+        ("QueueDepthPeak", snap["queue_peak"]),
+        ("OverlappingSourceDuplicateFilesSkipped", snap.get("overlapping_source_duplicates", 0)),
+        ("ProcessorThreadsAliveAtCompletion", snap.get("processor_threads_alive", 0)),
+        ("ProcessorUnhandledItemFailures", snap.get("processor_unhandled_item_failures", 0)),
+        ("ProcessorThreadFailures", snap.get("processor_thread_failures", 0)),
+        ("ProcessorRestarts", snap.get("processor_restarts", 0)),
+        ("DedupWriteFailures", snap.get("dedup_write_failures", 0)),
+        ("OCRTransactionCostUSD", cost),
+        ("PDFWorkbookImported", str(pdf_workbook) if pdf_workbook else ""),
+        ("IncludedMonthlyOCRCapacitySupplied", included_monthly_capacity),
+        ("MigrationMonthsForIncludedCapacity", migration_months),
+        ("SecondsUntilFirstCandidateDiscovered", round(snap["first_candidate_time"] - pipeline_start, 3) if snap["first_candidate_time"] else ""),
+        ("SecondsUntilFirstCandidateProcessed", round(snap["first_processed_time"] - pipeline_start, 3) if snap["first_processed_time"] else ""),
+        ("LogFile", str(log_path)),
+        ("OutputWorkbook", str(output_path)),
+    ]
+    rows.extend(resource_summary.items())
+    return pd.DataFrame(rows, columns=["Metric", "Value"])
+
+
+def style_workbook(path: Path) -> None:
+    workbook = load_workbook(path)
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_font = Font(color="FFFFFF", bold=True)
+    warning_fill = PatternFill("solid", fgColor="FFF2CC")
+    for worksheet in workbook.worksheets:
+        worksheet.freeze_panes = "A2"
+        worksheet.auto_filter.ref = worksheet.dimensions
+        for cell in worksheet[1]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for index, column in enumerate(worksheet.columns, 1):
+            width = min(max(max((len(str(cell.value)) for cell in column if cell.value is not None), default=8) + 2, 10), 90)
+            worksheet.column_dimensions[get_column_letter(index)].width = width
+        if worksheet.title in {"Migration Cost Summary", "Runtime Statistics"}:
+            for row in worksheet.iter_rows(min_row=2):
+                if row and isinstance(row[0].value, str) and ("conservative" in row[0].value.lower() or "unverified" in row[0].value.lower()):
+                    for cell in row:
+                        cell.fill = warning_fill
+    workbook.save(path)
+
+
+def write_report(output_path: Path, frames: Sequence[Tuple[str, pd.DataFrame]]) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        for sheet_name, frame in frames:
+            frame.to_excel(writer, sheet_name=sheet_name[:31], index=False)
+    style_workbook(output_path)
+
+
+def hide_document_names(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    return frame.drop(columns=[column for column in ["file_path", "file_name", "relative_path"] if column in frame], errors="ignore")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Estimate SharePoint/Purview OCR transactions for Office embedded images and standalone images.")
+    parser.add_argument("--gatekeepers", default="Gatekeepers.xlsx")
+    parser.add_argument("--sheet")
+    parser.add_argument("--output")
+    parser.add_argument("--log-dir", default="Logs")
+    parser.add_argument("--pdf-workbook", help="Optional PDF Readiness Scanner workbook to import for combined migration totals")
+    parser.add_argument("--max-processors", type=int, default=16)
+    parser.add_argument("--max-enumerators", type=int, default=12)
+    parser.add_argument("--queue-size", type=int, default=20000)
+    parser.add_argument("--log-sample-seconds", type=float, default=30)
+    parser.add_argument("--resource-sample-seconds", type=float, default=30)
+    parser.add_argument("--stall-warning-seconds", type=float, default=300, help="Warn when queued work makes no completion progress for this many seconds")
+    parser.add_argument("--max-processor-restarts", type=int, default=100, help="Maximum automatic replacements for unexpectedly exited processor threads")
+    parser.add_argument("--ocr-transaction-cost", type=float, default=DEFAULT_OCR_TRANSACTION_COST)
+    parser.add_argument("--included-monthly-capacity", type=int, default=0, help="Optional OCR transactions per month available at no charge; default 0 avoids assuming tenant capacity is unused")
+    parser.add_argument("--migration-months", type=int, default=1, help="Number of months over which supplied included capacity can be applied")
+    parser.add_argument("--include-document-names", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    if args.max_processors < 1 or args.max_enumerators < 1:
+        parser.error("--max-processors and --max-enumerators must be at least 1")
+    if args.queue_size < 1:
+        parser.error("--queue-size must be at least 1")
+    if args.max_processor_restarts < 0:
+        parser.error("--max-processor-restarts cannot be negative")
+    if args.ocr_transaction_cost < 0:
+        parser.error("--ocr-transaction-cost cannot be negative")
+    if args.included_monthly_capacity < 0 or args.migration_months < 1:
+        parser.error("--included-monthly-capacity cannot be negative and --migration-months must be at least 1")
+    args.log_sample_seconds = max(float(args.log_sample_seconds), 1.0)
+    args.resource_sample_seconds = max(float(args.resource_sample_seconds), 1.0)
+    args.stall_warning_seconds = max(float(args.stall_warning_seconds), 10.0)
+
+    start = dt.datetime.now()
+    stamp = start.strftime("%Y%m%d_%H%M%S")
+    output_path = Path(args.output) if args.output else Path(f"Purview_Migration_OCR_Cost_v11_{stamp}.xlsx")
+    log_dir = Path(args.log_dir)
+    log_path = setup_logging(log_dir, args.verbose)
+    resource_csv = log_dir / f"ResourceMetrics_MigrationOCR_v11_{stamp}.csv"
+    hash_db = log_dir / f"EmbeddedImageHashes_v11_{stamp}.sqlite"
+    counters = Counters()
+    monitor = ResourceMonitor(resource_csv, args.resource_sample_seconds, counters, args.max_processors)
+    dedup_store = DedupStore(hash_db)
+    monitor.start()
+    try:
+        sources = load_sources(Path(args.gatekeepers), args.sheet)
+        logging.info("Loaded %s source paths", len(sources))
+        results, exception_records, source_errors, pipeline_frame, pipeline_start = scan_sources(sources, args, counters, dedup_store)
+        monitor.stop()
+        detail = pd.DataFrame([asdict(result) for result in results])
+        if detail.empty:
+            detail = pd.DataFrame(columns=[field.name for field in FileResult.__dataclass_fields__.values()])
+        detail = apply_tiff_estimates(detail)
+        detail = apply_office_exception_estimates(detail)
+        exceptions = pd.DataFrame([asdict(record) for record in exception_records])
+        source_errors_frame = pd.DataFrame(source_errors)
+        inventory = inventory_frame(counters)
+        pdf_exposure, pdf_team, pdf_values = load_pdf_exposure(Path(args.pdf_workbook) if args.pdf_workbook else None)
+        summary = cost_summary(
+            detail, dedup_store, args.ocr_transaction_cost, pdf_values,
+            args.included_monthly_capacity, args.migration_months,
+        )
+        teams = team_summary(detail, sources, args.ocr_transaction_cost, pdf_team)
+        folders = folder_summary(detail, sources, args.ocr_transaction_cost)
+        duplicates = dedup_store.duplicate_summary()
+        enriched_detail = enrich_with_sources(detail, sources)
+        office_detail = enriched_detail[enriched_detail["file_category"].isin(["DocumentedOffice", "OOXMLVariant"])].copy()
+        image_detail = enriched_detail[enriched_detail["file_category"] == "StandaloneImage"].copy()
+        if not args.include_document_names:
+            office_detail = hide_document_names(office_detail)
+            image_detail = hide_document_names(image_detail)
+            exceptions = hide_document_names(exceptions)
+        end = dt.datetime.now()
+        runtime = runtime_statistics(
+            start,
+            end,
+            sources,
+            detail,
+            counters,
+            log_path,
+            output_path,
+            monitor.summary(),
+            pipeline_start,
+            args.ocr_transaction_cost,
+            Path(args.pdf_workbook) if args.pdf_workbook else None,
+            args.included_monthly_capacity,
+            args.migration_months,
+        )
+        resource_frame = pd.read_csv(resource_csv) if resource_csv.exists() else pd.DataFrame()
+        frames: List[Tuple[str, pd.DataFrame]] = [
+            ("Migration Cost Summary", summary),
+            ("Team Cost Summary", teams),
+            ("Folder Cost Summary", folders),
+            ("File Type Inventory", inventory),
+            ("Office Document Detail", office_detail),
+            ("Image File Detail", image_detail),
+            ("Duplicate Image Summary", duplicates),
+            ("Exceptions", exceptions),
+            ("Source Errors", source_errors_frame),
+            ("Pipeline Metrics", pipeline_frame),
+            ("Resource Metrics", resource_frame),
+            ("Runtime Statistics", runtime),
+        ]
+        if not pdf_exposure.empty:
+            frames.insert(1, ("Imported PDF Exposure", pdf_exposure))
+        write_report(output_path, frames)
+        logging.info("Scan complete: %s", output_path.resolve())
+        logging.info("Embedded image hash database retained for audit: %s", hash_db.resolve())
+        logging.info("Embedded image deduplication status: %s", dedup_store.status())
+        return 0
+    except Exception as exc:
+        try:
+            monitor.stop()
+        except Exception:
+            pass
+        logging.error("Fatal error: %s", exc)
+        logging.debug(traceback.format_exc())
+        return 1
+    finally:
+        dedup_store.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
