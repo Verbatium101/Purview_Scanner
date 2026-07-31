@@ -1,9 +1,10 @@
 <#
-Purview Migration OCR Cost Scanner v1.2 launcher
+Purview Migration OCR Cost Scanner v1.2.1 launcher
 
-V1.2 uses Source_Locations.csv with a required UNC_Path header by default. It
-runs Office/image inspection in supervised child processes so a blocked SMB read
-can be timed out, retried, and isolated without freezing the entire scan.
+V1.2.1 uses Source_Locations.csv with a required UNC_Path header by default. It
+runs both source enumeration and Office/image inspection in supervised child
+processes so blocked SMB operations can be timed out, retried, and isolated
+without freezing the entire scan.
 #>
 [CmdletBinding()]
 param(
@@ -19,6 +20,12 @@ param(
     [double]$LogSampleSeconds = 30,
     [double]$ResourceSampleSeconds = 30,
     [double]$StallWarningSeconds = 300,
+    [double]$EnumerationTimeoutSeconds = 900,
+    [int]$MaxEnumerationRetries = 1,
+    [double]$EnumerationRetryDelaySeconds = 300,
+    [int]$EnumerationCircuitBreakerTimeouts = 0,
+    [double]$EnumerationCircuitBreakerWindowSeconds = 120,
+    [double]$EnumerationCircuitBreakerCooldownSeconds = 300,
     [double]$FileTimeoutSeconds = 900,
     [int]$MaxFileRetries = 1,
     [double]$RetryDelaySeconds = 300,
@@ -71,7 +78,7 @@ if ([string]::IsNullOrWhiteSpace($Python)) {
 }
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Scanner = Join-Path $Root "Purview_Migration_OCR_Cost_Scanner_v1_2.py"
+$Scanner = Join-Path $Root "Purview_Migration_OCR_Cost_Scanner_v1_2_1.py"
 $Requirements = Join-Path $Root "requirements.txt"
 
 Write-Status "Using Python command: $Python"
@@ -88,6 +95,12 @@ $Arguments = @(
     "--log-sample-seconds", $LogSampleSeconds,
     "--resource-sample-seconds", $ResourceSampleSeconds,
     "--stall-warning-seconds", $StallWarningSeconds,
+    "--enumeration-timeout-seconds", $EnumerationTimeoutSeconds,
+    "--max-enumeration-retries", $MaxEnumerationRetries,
+    "--enumeration-retry-delay-seconds", $EnumerationRetryDelaySeconds,
+    "--enumeration-circuit-breaker-timeouts", $EnumerationCircuitBreakerTimeouts,
+    "--enumeration-circuit-breaker-window-seconds", $EnumerationCircuitBreakerWindowSeconds,
+    "--enumeration-circuit-breaker-cooldown-seconds", $EnumerationCircuitBreakerCooldownSeconds,
     "--file-timeout-seconds", $FileTimeoutSeconds,
     "--max-file-retries", $MaxFileRetries,
     "--retry-delay-seconds", $RetryDelaySeconds,

@@ -1,89 +1,49 @@
-# Purview Migration OCR Cost Scanner v1.2
+# Purview Migration OCR Cost Scanner v1.2.1
 
 ## Purpose
 
-This is the non-PDF companion to the **Purview PDF Readiness Scanner v3.3.2**. It inventories SharePoint-bound Office and image files and estimates OCR transaction exposure for:
-
-- Standalone image files.
-- Multipage TIF/TIFF files.
-- Embedded images in DOCX, PPTX, and XLSX.
-- Separately labeled exposure in macro-enabled and template OOXML variants.
-- Optional combined reporting from a completed PDF scanner workbook.
+This is the non-PDF companion to the **Purview PDF Readiness Scanner v3.3.2**. It inventories SharePoint-bound Office and image files and estimates OCR transaction exposure for standalone images, multipage TIFF files, embedded images in supported Office packages, and separately labeled OOXML variants. It can optionally import the completed PDF scanner workbook for a combined migration estimate.
 
 The scanner opens source files read-only. It does not save, rename, move, delete, repair, or update source files.
 
-## V1.2 changes
+## V1.2.1 enumeration hardening
 
-V1.2 is a reliability release based on the July 2026 enterprise pilot.
+V1.2 isolated file inspection in supervised child processes, but directory enumeration still used ordinary Python threads. A thread blocked in a Windows SMB directory call cannot be safely interrupted. V1.2.1 extends the same process supervision to source enumeration.
 
-### Exception-preservation fix
+Potentially blocking enumeration operations now occur inside a killable child process:
 
-V1.1 could replace a real file-access or inspection exception with:
+- Source existence/access check.
+- `os.scandir()` directory listing.
+- Entry type checks.
+- File metadata/stat calls.
 
-```text
-UnboundLocalError: cannot access local variable 'exc'
-```
+The child process updates a heartbeat while directory entries are flowing. The parent terminates the child only when the heartbeat has stopped for the configured timeout, so a very large but actively returning directory does not appear hung.
 
-Python clears an exception variable after its `except` block. V1.2 stores the exception text inside the block and retains the actual category and message, such as `AccessDenied`, `MissingFile`, `FileSystemError`, or `UnexpectedProcessingFailure`.
-
-### SMB-stall containment
-
-The pilot showed all 16 processor threads blocked in SMB/file I/O for about 15 hours. A Python thread blocked inside a Windows SMB call cannot be safely cancelled. V1.2 therefore replaces processing threads with **supervised child processes**:
-
-1. Each child process handles one file at a time.
-2. The parent records the assigned file identifier, source identifier, extension, and start time.
-3. If a file exceeds `FileTimeoutSeconds`, the parent terminates that process.
-4. The file is deferred and retried up to `MaxFileRetries`.
-5. A replacement process continues with other work.
-6. If several processes time out together, the SMB circuit breaker pauses all processing, recycles the process pool, waits for a cooldown, and resumes.
-7. A file that still cannot complete is retained as `SMBReadTimeout` and receives an estimated transaction count where the format permits it.
-
-The default policy is:
+### Default enumeration recovery policy
 
 | Setting | Default |
 |---|---:|
-| File timeout | 900 seconds / 15 minutes |
-| File retries | 1 |
+| Enumeration heartbeat timeout | 900 seconds / 15 minutes |
+| Source enumeration retries | 1 |
 | Retry delay | 300 seconds / 5 minutes |
-| Circuit trip threshold | Half the configured processors, minimum 2 |
+| Circuit trip threshold | Half the configured enumerators |
 | Circuit observation window | 120 seconds |
 | Circuit cooldown | 300 seconds / 5 minutes |
-| Maximum processor replacements | 500 |
 
-With the defaults, a persistent SMB event is bounded to roughly 35 minutes for an individual file rather than allowing a worker to remain blocked overnight.
+When an enumeration process times out:
 
-### Correct stall detection
+1. The process is terminated, including the blocked SMB call.
+2. The source and last directory identifier are recorded.
+3. The source is retried after the configured delay.
+4. Files already discovered during the earlier attempt are de-duplicated and are not counted or processed twice.
+5. If several enumerators time out close together, the enumeration circuit breaker pauses new source attempts before retrying.
+6. If the source still cannot complete after its retries, the source is marked `EnumerationTimedOut`; other source locations continue.
 
-V1.1 warned only when reported queue depth was greater than zero. Queue depth was stale during the pilot, so the warning did not fire even though thousands of candidates were outstanding.
+A retry currently restarts traversal of that source from its root. Previously discovered paths are skipped, so totals remain correct, but a timeout late in a very large source can add repeat traversal time. The Source Coverage and Source Errors worksheets make an incomplete source explicit rather than silently treating it as complete.
 
-V1.2 uses:
+## Source input
 
-```text
-OutstandingCandidates = CandidateFilesDiscovered - CandidateFilesProcessed
-```
-
-Warnings and metrics now include:
-
-- Outstanding candidates.
-- Deferred retries.
-- Processes alive and in flight.
-- Seconds since the last completed candidate.
-- Oldest in-flight age.
-- Oldest in-flight file identifier, source identifier, and extension.
-- Processing timeouts and retries.
-- Circuit-breaker state and trip count.
-
-Document names are not required for these diagnostics.
-
-## Source locations input
-
-The preferred input is:
-
-```text
-Source_Locations.csv
-```
-
-with one required header:
+The preferred source file is `Source_Locations.csv` with one required header:
 
 ```csv
 UNC_Path
@@ -91,24 +51,26 @@ UNC_Path
 \\server\share\department-two
 ```
 
-A CSV file does not contain worksheets. Put all 110+ source locations in the one CSV table under `UNC_Path`.
-
-For compatibility, `.xlsx` and `.xlsm` source files are also supported. When no worksheet is specified, the scanner prefers a worksheet named `Sources` and otherwise uses the first worksheet.
-
-Duplicate UNC paths and blank rows are skipped. A warning is logged for duplicate paths.
+All normalized source locations can be placed in this one CSV. Excel `.xlsx` and `.xlsm` inputs remain supported; when no sheet is specified, the scanner prefers a worksheet named `Sources`.
 
 ## Recommended command
 
 ```powershell
-.\Run-PurviewMigrationOcrCostScan_v1_2.ps1 `
+.\Run-PurviewMigrationOcrCostScan_v1_2_1.ps1 `
   -SourceLocationsPath "D:\PDF_Scanner\Source_Locations.csv" `
   -PdfWorkbook "D:\PDF_Scanner\Purview_PDF_Readiness_v332_Final.xlsx" `
-  -OutputPath "D:\PDF_Scanner\Purview_Migration_OCR_Cost_v12.xlsx" `
+  -OutputPath "D:\PDF_Scanner\Purview_Migration_OCR_Cost_v121.xlsx" `
   -LogDir "D:\PDF_Scanner\Logs" `
   -MaxEnumerators 12 `
   -MaxProcessors 16 `
   -QueueSize 20000 `
   -StallWarningSeconds 300 `
+  -EnumerationTimeoutSeconds 900 `
+  -MaxEnumerationRetries 1 `
+  -EnumerationRetryDelaySeconds 300 `
+  -EnumerationCircuitBreakerTimeouts 0 `
+  -EnumerationCircuitBreakerWindowSeconds 120 `
+  -EnumerationCircuitBreakerCooldownSeconds 300 `
   -FileTimeoutSeconds 900 `
   -MaxFileRetries 1 `
   -RetryDelaySeconds 300 `
@@ -119,82 +81,57 @@ Duplicate UNC paths and blank rows are skipped. A warning is logged for duplicat
   -OcrTransactionCost 0.001
 ```
 
-`-CircuitBreakerTimeouts 0` automatically uses half of `MaxProcessors`, with a minimum of two.
+A circuit threshold of zero automatically selects half of the configured worker count.
 
-Keep `LogDir`, the output workbook, and the SQLite database on a local server disk rather than an SMB share.
+Keep the output workbook, logs, Resource Metrics CSV, and SQLite database on the server's local disk rather than an SMB share.
 
-## How timed-out files affect cost
+## Enumeration telemetry
 
-- DOCX, PPTX, XLSX, and inspected OOXML variants use the existing comparable-document cohort estimate.
-- Non-TIFF supported standalone images receive one estimated transaction by documented extension.
-- TIF/TIFF files use the readable-TIFF page cohort estimate.
-- The original timeout or processor exception remains visible in the detail and Exceptions worksheets.
-- The scanner never silently treats an unscanned eligible file as zero cost.
+The log, Pipeline Metrics worksheet, Resource Metrics CSV, Runtime Statistics, and Source Coverage now expose:
 
-## Source coverage
+- Enumerator processes alive.
+- Enumeration attempts and retries.
+- Enumeration timeouts.
+- Enumeration process/communication failures.
+- Enumeration circuit-breaker trips and current state.
+- Oldest enumeration heartbeat age.
+- Source identifier and hashed directory identifier associated with the oldest heartbeat.
+- Per-source start/completion times, files, bytes, candidate count, errors, and final status.
 
-The new **Source Coverage** worksheet contains one row for every loaded source:
+Actual directory names do not need to be placed in periodic telemetry; identifiers are hashes. The Source Errors worksheet retains the actual affected path when document names are allowed in the workbook policy.
 
-- Source ID and UNC path.
-- Enumeration status.
-- Start and completion time.
-- Files and candidates discovered.
-- Total source size.
-- Enumeration error count.
+## Interpreting statuses
 
-For a full run, confirm that the row count matches the normalized CSV and that every source is `Completed` or has an explained error status.
+- `Completed`: the source completed without enumeration errors.
+- `CompletedWithErrors`: traversal completed, but one or more directory/stat errors or a recovered timeout occurred.
+- `SourceNotFound`: the root did not exist or was inaccessible.
+- `EnumerationTimedOut`: retries were exhausted after a blocked SMB enumeration operation.
+- `EnumerationFailed`: an unrecovered process or supervisor failure occurred.
 
-## Workbook worksheets
+A recovered timeout remains visible even when the retry completes. This is intentional so the file-server incident is auditable.
 
-- **Migration Cost Summary**
-- **Imported PDF Exposure**, when supplied
-- **Team Cost Summary**
-- **Folder Cost Summary**
-- **File Type Inventory**
-- **Office Document Detail**
-- **Image File Detail**
-- **Duplicate Image Summary**
-- **Exceptions**
-- **Source Coverage**
-- **Source Errors**
-- **Pipeline Metrics**
-- **Resource Metrics**
-- **Runtime Statistics**
+## V1.2 processing protections retained
 
-## Operational interpretation
+V1.2.1 retains all V1.2 file-processing protections:
 
-A circuit-breaker trip does not automatically prove that a document is corrupt. It indicates that several isolated processors exceeded the SMB/read deadline close together. Check file-server, DFS, storage, antivirus, network, and Windows event logs for the same period.
-
-A small number of isolated timeouts usually indicates unusually slow or problematic files. A cluster of timeouts across several workers usually indicates a share, network, storage, or SMB-client incident.
-
-Do not set `FileTimeoutSeconds` aggressively low for the full scan. Fifteen minutes is intentionally generous and should distinguish abnormal SMB blocking from large but valid Office packages. After the full run, the `OldestInFlightSeconds` distribution can be used to tune the timeout.
-
-## Remaining boundary
-
-V1.2 isolates **file inspection** from SMB hangs. Directory enumeration still uses standard Windows/Python directory traversal. The Source Coverage and Source Errors worksheets make enumeration gaps visible, but a directory-listing call blocked indefinitely by the operating system is not forcibly terminated in this release.
-
-## Dependencies
-
-- pandas
-- openpyxl
-- psutil
-- Pillow
-
-Python's built-in `sqlite3` and `multiprocessing` modules are used; no separate SQLite installation or database server is required.
+- Hard per-file child-process timeout.
+- Deferred file retries.
+- Processing circuit breaker and cooldown.
+- Worker replacement.
+- Correct preservation of the original exception instead of `UnboundLocalError`.
+- Non-zero cost estimates for eligible files that remain unreadable or time out.
 
 ## Validation completed
 
-- Python syntax compilation.
-- Normal mixed Office/image processing.
-- `Source_Locations.csv` loading with `UNC_Path`.
-- Excel `Sources` worksheet compatibility.
-- Real `MissingFile` exception retained without `UnboundLocalError`.
-- Deliberately blocked file terminated at the hard timeout.
-- Timed-out process replaced while remaining files completed.
-- Deferred retry succeeded after the simulated SMB condition cleared.
-- Two simultaneous timeouts opened the circuit breaker, recycled the process pool, and completed all files after cooldown.
-- Timed-out standalone images receive a non-zero estimated transaction.
-- Candidate discovered and processed totals reconcile.
-- Source files remain read-only.
+- Python syntax compilation passed.
+- CLI argument validation and help output passed.
+- Normal nested-directory enumeration completed with exact file and candidate reconciliation.
+- A deliberately frozen enumerator process was terminated at the heartbeat timeout.
+- The source was retried after cooldown and completed.
+- Enumeration timeout, retry, and circuit-breaker metrics were recorded.
+- Partial enumeration followed by retry did not double-count files or candidates.
+- File processing and workbook generation completed after enumeration recovery.
+- Source files remained read-only.
+- ZIP integrity was validated.
 
-PowerShell was not installed in the build environment, so the launcher was statically validated rather than executed.
+PowerShell was unavailable in the build environment, so the launcher was statically inspected rather than executed.

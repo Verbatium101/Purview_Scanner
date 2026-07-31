@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Purview Migration OCR Cost Scanner v1.2
+Purview Migration OCR Cost Scanner v1.2.1
 
 Companion scanner for the Purview PDF Readiness Scanner. It inventories files that
 will be migrated to SharePoint and estimates OCR pay-as-you-go transactions for:
@@ -89,7 +89,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.2"
+VERSION = "1.2.1"
 DEFAULT_OCR_TRANSACTION_COST = 0.001
 MAX_IMAGE_BYTES = 50 * 1024 * 1024  # Microsoft says images must be less than 50 MB.
 MIN_IMAGE_DIMENSION = 50
@@ -241,6 +241,15 @@ class Counters:
         self.oldest_inflight_file_identifier = ""
         self.oldest_inflight_source_id = ""
         self.oldest_inflight_extension = ""
+        self.enumerator_processes_alive = 0
+        self.enumeration_timeouts = 0
+        self.enumeration_retries = 0
+        self.enumeration_process_failures = 0
+        self.enumeration_circuit_breaker_trips = 0
+        self.oldest_enumeration_seconds = 0.0
+        self.oldest_enumeration_source_id = ""
+        self.oldest_enumeration_path_identifier = ""
+        self.last_enumerated_time: Optional[float] = None
 
     def record_file(self, extension: str, size: int, category: str, is_candidate: bool) -> None:
         with self.lock:
@@ -249,6 +258,7 @@ class Counters:
             self.extension_counts[extension or "[no extension]"] += 1
             self.extension_bytes[extension or "[no extension]"] += max(int(size), 0)
             self.category_counts[category] += 1
+            self.last_enumerated_time = time.perf_counter()
             if is_candidate:
                 self.candidates_discovered += 1
                 if self.first_candidate_time is None:
@@ -293,6 +303,35 @@ class Counters:
     def record_circuit_breaker_trip(self) -> None:
         with self.lock:
             self.circuit_breaker_trips += 1
+
+    def record_enumeration_timeout(self) -> None:
+        with self.lock:
+            self.enumeration_timeouts += 1
+
+    def record_enumeration_retry(self) -> None:
+        with self.lock:
+            self.enumeration_retries += 1
+
+    def record_enumeration_process_failure(self) -> None:
+        with self.lock:
+            self.enumeration_process_failures += 1
+
+    def record_enumeration_circuit_breaker_trip(self) -> None:
+        with self.lock:
+            self.enumeration_circuit_breaker_trips += 1
+
+    def set_enumerator_runtime(
+        self,
+        alive: int,
+        oldest_seconds: float = 0.0,
+        oldest_source_id: str = "",
+        oldest_path_identifier: str = "",
+    ) -> None:
+        with self.lock:
+            self.enumerator_processes_alive = max(int(alive), 0)
+            self.oldest_enumeration_seconds = max(float(oldest_seconds), 0.0)
+            self.oldest_enumeration_source_id = oldest_source_id
+            self.oldest_enumeration_path_identifier = oldest_path_identifier
 
     def set_processor_runtime(
         self,
@@ -361,6 +400,15 @@ class Counters:
                 "oldest_inflight_file_identifier": self.oldest_inflight_file_identifier,
                 "oldest_inflight_source_id": self.oldest_inflight_source_id,
                 "oldest_inflight_extension": self.oldest_inflight_extension,
+                "enumerator_processes_alive": self.enumerator_processes_alive,
+                "enumeration_timeouts": self.enumeration_timeouts,
+                "enumeration_retries": self.enumeration_retries,
+                "enumeration_process_failures": self.enumeration_process_failures,
+                "enumeration_circuit_breaker_trips": self.enumeration_circuit_breaker_trips,
+                "oldest_enumeration_seconds": self.oldest_enumeration_seconds,
+                "oldest_enumeration_source_id": self.oldest_enumeration_source_id,
+                "oldest_enumeration_path_identifier": self.oldest_enumeration_path_identifier,
+                "last_enumerated_time": self.last_enumerated_time,
             }
 
 
@@ -565,11 +613,12 @@ class DedupStore:
 
 
 class ResourceMonitor:
-    def __init__(self, path: Path, interval: float, counters: Counters, workers: int) -> None:
+    def __init__(self, path: Path, interval: float, counters: Counters, workers: int, enumerators: int) -> None:
         self.path = path
         self.interval = max(float(interval), 1.0)
         self.counters = counters
         self.workers = workers
+        self.enumerators = enumerators
         self.stop_event = threading.Event()
         self.thread: Optional[threading.Thread] = None
         self.rows: List[Tuple[float, float, float, float]] = []
@@ -578,6 +627,9 @@ class ResourceMonitor:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         header = [
             "Timestamp", "CPUPercent", "MemoryPercent", "MemoryUsedGB", "MemoryAvailableGB",
+            "EnumeratorsConfigured", "EnumeratorProcessesAlive", "EnumerationTimeouts", "EnumerationRetries",
+            "EnumerationProcessFailures", "EnumerationCircuitBreakerTrips", "OldestEnumerationHeartbeatAgeSeconds",
+            "OldestEnumerationSourceId", "OldestEnumerationPathIdentifier",
             "ProcessorsConfigured", "ProcessorsAlive", "QueueDepth", "QueueCapacity", "QueueUtilizationPct",
             "QueueDepthPeak", "DeferredRetries", "OutstandingCandidates", "ProcessorsInFlight",
             "ProcessorUnhandledItemFailures", "ProcessorProcessFailures", "ProcessorRestarts",
@@ -611,6 +663,10 @@ class ResourceMonitor:
             seconds_since_last = round(time.perf_counter() - last_processed, 1) if last_processed else ""
             row = [
                 dt.datetime.now().isoformat(timespec="seconds"), cpu, mem.percent, used, available,
+                self.enumerators, snap["enumerator_processes_alive"], snap["enumeration_timeouts"],
+                snap["enumeration_retries"], snap["enumeration_process_failures"],
+                snap["enumeration_circuit_breaker_trips"], round(float(snap["oldest_enumeration_seconds"]), 1),
+                snap["oldest_enumeration_source_id"], snap["oldest_enumeration_path_identifier"],
                 self.workers, snap["processor_threads_alive"], depth, capacity, utilization, snap["queue_peak"],
                 snap["deferred_retries"], snap["outstanding_candidates"], snap["processing_inflight"],
                 snap["processor_unhandled_item_failures"], snap["processor_thread_failures"], snap["processor_restarts"],
@@ -653,7 +709,7 @@ class ResourceMonitor:
 
 def setup_logging(log_dir: Path, verbose: bool) -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
-    path = log_dir / f"PurviewMigrationOCRCost_v12_{dt.datetime.now():%Y%m%d_%H%M%S}.log"
+    path = log_dir / f"PurviewMigrationOCRCost_v121_{dt.datetime.now():%Y%m%d_%H%M%S}.log"
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
@@ -781,6 +837,123 @@ def safe_stat(path: str) -> os.stat_result:
 
 def modified_iso(stat_result: os.stat_result) -> str:
     return dt.datetime.fromtimestamp(stat_result.st_mtime).isoformat(timespec="seconds")
+
+
+def enumerator_process_main(source: Source, connection: Any, heartbeat: Any, batch_size: int = 250) -> None:
+    """Enumerate one source in a killable child process.
+
+    Every potentially blocking SMB operation (existence check, directory listing,
+    entry type check, and stat) occurs in this process. The parent can terminate
+    the process when its heartbeat stops advancing. Directory traversal is
+    explicit instead of using os.walk so the heartbeat advances while a very
+    large directory is yielding entries.
+    """
+    batch: List[Tuple[str, str, str, int, str, bool, str]] = []
+    last_beat = 0.0
+    last_progress_message = 0.0
+
+    def beat(force: bool = False) -> None:
+        nonlocal last_beat
+        now = time.time()
+        if force or now - last_beat >= 1.0:
+            try:
+                with heartbeat.get_lock():
+                    heartbeat.value = now
+            except Exception:
+                heartbeat.value = now
+            last_beat = now
+
+    def send(message: Tuple[Any, ...]) -> None:
+        beat(force=True)
+        connection.send(message)
+        beat(force=True)
+
+    def flush() -> None:
+        nonlocal batch
+        if batch:
+            send(("batch", batch))
+            batch = []
+
+    def report_error(path: str, error: BaseException) -> None:
+        send(("error", path or "", type(error).__name__, str(error)))
+
+    try:
+        beat(force=True)
+        try:
+            os.stat(source.unc_path, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            send(("source_not_found", str(exc)))
+            return
+        except PermissionError as exc:
+            send(("source_access_denied", type(exc).__name__, str(exc)))
+            return
+        except OSError as exc:
+            send(("source_access_error", type(exc).__name__, str(exc)))
+            return
+
+        pending_directories: List[str] = [source.unc_path]
+        while pending_directories:
+            directory = pending_directories.pop()
+            beat(force=True)
+            now = time.time()
+            if now - last_progress_message >= 5.0:
+                send(("progress", directory))
+                last_progress_message = now
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        beat()
+                        now = time.time()
+                        if now - last_progress_message >= 5.0:
+                            send(("progress", directory))
+                            last_progress_message = now
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                pending_directories.append(entry.path)
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                        except OSError as exc:
+                            report_error(entry.path, exc)
+                            continue
+
+                        path = entry.path
+                        name = entry.name
+                        extension = Path(name).suffix.lower()
+                        category = classify_extension(extension)
+                        modified = ""
+                        try:
+                            stat_result = entry.stat(follow_symlinks=False)
+                            size = int(stat_result.st_size)
+                            modified = modified_iso(stat_result)
+                        except OSError as exc:
+                            size = 0
+                            report_error(path, exc)
+                        is_candidate = category in {"DocumentedOffice", "OOXMLVariant", "StandaloneImage"}
+                        try:
+                            relative = os.path.relpath(path, source.unc_path)
+                        except Exception:
+                            relative = name
+                        batch.append((path, extension, category, size, modified, is_candidate, relative))
+                        if len(batch) >= max(int(batch_size), 1):
+                            flush()
+            except OSError as exc:
+                report_error(directory, exc)
+                continue
+
+        flush()
+        send(("complete",))
+    except BaseException as exc:
+        try:
+            flush()
+            send(("fatal", type(exc).__name__, str(exc), traceback.format_exc()))
+        except Exception:
+            pass
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
 
 
 def inspect_image_bytes(data: bytes, extension: str) -> Tuple[str, Optional[int], Optional[int], Optional[int], str]:
@@ -1198,12 +1371,11 @@ def scan_sources(
     counters: Counters,
     dedup_store: DedupStore,
 ) -> Tuple[List[FileResult], List[ExceptionRecord], List[Dict[str, Any]], pd.DataFrame, pd.DataFrame, float]:
-    """Enumerate in threads and inspect files in supervised child processes.
+    """Enumerate and inspect files in supervised child processes.
 
-    SMB calls can block inside the Windows kernel and a Python thread cannot be
-    safely cancelled. V1.2 therefore isolates every inspection in a long-lived
-    child process. A process exceeding the per-file timeout is terminated,
-    replaced, and its candidate is deferred for a bounded retry.
+    V1.2.1 isolates both directory traversal and file inspection from the parent
+    process. A blocked SMB enumeration or file read can be terminated, retried,
+    and recorded without freezing the entire scan.
     """
     candidate_queue: queue.Queue[Candidate] = queue.Queue(maxsize=args.queue_size)
     source_queue: queue.Queue[Source] = queue.Queue()
@@ -1227,30 +1399,105 @@ def scan_sources(
             "EnumerationStatus": "Pending",
             "EnumerationStarted": "",
             "EnumerationCompleted": "",
+            "EnumerationAttempts": 0,
+            "EnumerationTimeouts": 0,
+            "EnumerationRetries": 0,
+            "EnumerationProcessFailures": 0,
+            "EnumerationErrors": 0,
+            "LastEnumerationError": "",
             "FilesEnumerated": 0,
             "BytesEnumerated": 0,
             "CandidatesDiscovered": 0,
-            "EnumerationErrors": 0,
         }
         for source in sources
     }
+    ctx = mp.get_context("spawn")
+    enum_runtime_lock = threading.Lock()
+    enum_runtime: Dict[str, Dict[str, Any]] = {}
+    enum_circuit_lock = threading.Lock()
+    enum_timeout_events: collections.deque[float] = collections.deque()
+    enum_circuit_open_until = [0.0]
 
     def canonical(path: str) -> str:
         return os.path.normcase(os.path.abspath(path))
 
-    def walk_error(error: OSError, source: Source) -> None:
+    def record_enumeration_error(
+        source: Source,
+        path: str,
+        exception_type: str,
+        raw_exception: str,
+    ) -> None:
         with results_lock:
             source_errors.append(
                 {
                     "SourceId": source.source_id,
                     "UNCPath": source.unc_path,
-                    "Path": getattr(error, "filename", "") or "",
-                    "ExceptionType": type(error).__name__,
-                    "RawException": str(error),
+                    "Path": path or "",
+                    "ExceptionType": exception_type,
+                    "RawException": raw_exception,
                 }
             )
         with source_stats_lock:
-            source_stats[source.source_id]["EnumerationErrors"] += 1
+            stats = source_stats[source.source_id]
+            stats["EnumerationErrors"] += 1
+            stats["LastEnumerationError"] = f"{exception_type}: {raw_exception}"
+
+    def note_enumeration_timeout() -> None:
+        now = time.time()
+        counters.record_enumeration_timeout()
+        with enum_circuit_lock:
+            while enum_timeout_events and now - enum_timeout_events[0] > args.enumeration_circuit_breaker_window_seconds:
+                enum_timeout_events.popleft()
+            enum_timeout_events.append(now)
+            threshold = args.enumeration_circuit_breaker_timeouts or max(1, math.ceil(args.max_enumerators / 2))
+            if len(enum_timeout_events) >= threshold and enum_circuit_open_until[0] <= now:
+                enum_circuit_open_until[0] = now + args.enumeration_circuit_breaker_cooldown_seconds
+                counters.record_enumeration_circuit_breaker_trip()
+                logging.warning(
+                    "Enumeration circuit breaker opened for %.1f seconds after %s timeouts within %.1f seconds",
+                    args.enumeration_circuit_breaker_cooldown_seconds,
+                    len(enum_timeout_events),
+                    args.enumeration_circuit_breaker_window_seconds,
+                )
+
+    def wait_for_enumeration_circuit() -> None:
+        while True:
+            with enum_circuit_lock:
+                remaining = enum_circuit_open_until[0] - time.time()
+            if remaining <= 0:
+                return
+            stop_event.wait(min(remaining, 1.0))
+
+    def consume_enumeration_batch(source: Source, batch: Sequence[Tuple[str, str, str, int, str, bool, str]], attempt: int) -> None:
+        for path, extension, category, size, modified, is_candidate, relative in batch:
+            normalized = canonical(path)
+            with seen_lock:
+                if normalized in seen_paths:
+                    if attempt == 0:
+                        with counters.lock:
+                            counters.overlapping_source_duplicates += 1
+                    continue
+                seen_paths.add(normalized)
+            counters.record_file(extension, size, category, is_candidate)
+            with source_stats_lock:
+                stats = source_stats[source.source_id]
+                stats["FilesEnumerated"] += 1
+                stats["BytesEnumerated"] += max(int(size), 0)
+                if is_candidate:
+                    stats["CandidatesDiscovered"] += 1
+            if not is_candidate:
+                continue
+            candidate_queue.put(
+                Candidate(
+                    source=source,
+                    file_path=path,
+                    relative_path=relative,
+                    extension=extension,
+                    category=category,
+                    file_size_bytes=int(size),
+                    modified_time=modified,
+                )
+            )
 
     def enumerate_worker() -> None:
         while True:
@@ -1258,92 +1505,215 @@ def scan_sources(
                 source = source_queue.get_nowait()
             except queue.Empty:
                 return
+
             with counters.lock:
                 counters.sources_active += 1
-            with source_stats_lock:
-                source_stats[source.source_id]["EnumerationStatus"] = "Enumerating"
-                source_stats[source.source_id]["EnumerationStarted"] = dt.datetime.now().isoformat(timespec="seconds")
-            logging.info("Enumerating %s", source.unc_path)
             source_found = True
+            source_access_denied = False
+            completed = False
+            final_status = "EnumerationFailed"
+            attempt = 0
             try:
-                if not os.path.exists(source.unc_path):
-                    source_found = False
-                    with results_lock:
-                        source_errors.append(
-                            {
-                                "SourceId": source.source_id,
-                                "UNCPath": source.unc_path,
-                                "Path": source.unc_path,
-                                "ExceptionType": "SourceNotFound",
-                                "RawException": "Source path does not exist or is not accessible",
-                            }
-                        )
+                with source_stats_lock:
+                    source_stats[source.source_id]["EnumerationStatus"] = "Enumerating"
+                    source_stats[source.source_id]["EnumerationStarted"] = dt.datetime.now().isoformat(timespec="seconds")
+
+                while attempt <= args.max_enumeration_retries and not completed:
+                    wait_for_enumeration_circuit()
                     with source_stats_lock:
-                        source_stats[source.source_id]["EnumerationErrors"] += 1
-                    continue
-                for root, _directories, files in os.walk(
-                    source.unc_path,
-                    onerror=lambda error, src=source: walk_error(error, src),
-                    followlinks=False,
-                ):
-                    if stop_event.is_set():
-                        break
-                    for name in files:
-                        path = os.path.join(root, name)
-                        extension = Path(name).suffix.lower()
-                        category = classify_extension(extension)
-                        modified = ""
-                        try:
-                            stat_result = safe_stat(path)
-                            size = int(stat_result.st_size)
-                            modified = modified_iso(stat_result)
-                        except OSError:
-                            size = 0
-                        is_candidate = category in {"DocumentedOffice", "OOXMLVariant", "StandaloneImage"}
-                        normalized = canonical(path)
-                        with seen_lock:
-                            if normalized in seen_paths:
-                                with counters.lock:
-                                    counters.overlapping_source_duplicates += 1
-                                continue
-                            seen_paths.add(normalized)
-                        counters.record_file(extension, size, category, is_candidate)
+                        source_stats[source.source_id]["EnumerationAttempts"] += 1
+                    parent_conn, child_conn = ctx.Pipe(duplex=False)
+                    heartbeat = ctx.Value("d", time.time())
+                    process = ctx.Process(
+                        target=enumerator_process_main,
+                        args=(source, child_conn, heartbeat, args.enumeration_batch_size),
+                        name=f"EnumProc-{source.source_id[:8]}-A{attempt + 1}",
+                    )
+                    logging.info(
+                        "Enumerating %s (attempt %s/%s)",
+                        source.unc_path,
+                        attempt + 1,
+                        args.max_enumeration_retries + 1,
+                    )
+                    process.start()
+                    child_conn.close()
+                    current_path = source.unc_path
+                    with enum_runtime_lock:
+                        enum_runtime[source.source_id] = {
+                            "process": process,
+                            "heartbeat": heartbeat,
+                            "started": time.time(),
+                            "path": current_path,
+                        }
+
+                    attempt_completed = False
+                    retryable_failure = False
+                    failure_type = ""
+                    failure_message = ""
+                    fatal_traceback = ""
+                    exit_grace_started: Optional[float] = None
+
+                    try:
+                        while True:
+                            if parent_conn.poll(1.0):
+                                message = parent_conn.recv()
+                                kind = message[0]
+                                if kind == "batch":
+                                    consume_enumeration_batch(source, message[1], attempt)
+                                elif kind == "progress":
+                                    current_path = message[1] or source.unc_path
+                                    with enum_runtime_lock:
+                                        if source.source_id in enum_runtime:
+                                            enum_runtime[source.source_id]["path"] = current_path
+                                elif kind == "error":
+                                    record_enumeration_error(source, message[1], message[2], message[3])
+                                elif kind == "source_not_found":
+                                    source_found = False
+                                    failure_type = "SourceNotFound"
+                                    failure_message = message[1]
+                                    break
+                                elif kind == "source_access_denied":
+                                    source_access_denied = True
+                                    failure_type = "SourceAccessDenied"
+                                    failure_message = f"{message[1]}: {message[2]}"
+                                    break
+                                elif kind == "source_access_error":
+                                    failure_type = message[1]
+                                    failure_message = message[2]
+                                    retryable_failure = True
+                                    break
+                                elif kind == "fatal":
+                                    failure_type = message[1]
+                                    failure_message = message[2]
+                                    fatal_traceback = message[3]
+                                    retryable_failure = True
+                                    break
+                                elif kind == "complete":
+                                    attempt_completed = True
+                                    completed = True
+                                    final_status = "Completed"
+                                    break
+
+                            heartbeat_age = max(time.time() - float(heartbeat.value), 0.0)
+                            if heartbeat_age >= args.enumeration_timeout_seconds:
+                                failure_type = "EnumerationTimeout"
+                                failure_message = (
+                                    f"No enumeration heartbeat for {heartbeat_age:.1f} seconds; "
+                                    f"last_path_id={file_identifier(current_path)}"
+                                )
+                                retryable_failure = True
+                                note_enumeration_timeout()
+                                with source_stats_lock:
+                                    source_stats[source.source_id]["EnumerationTimeouts"] += 1
+                                logging.error(
+                                    "Enumeration timeout source_id=%s path_id=%s heartbeat_age_s=%.1f; terminating process",
+                                    source.source_id,
+                                    file_identifier(current_path),
+                                    heartbeat_age,
+                                )
+                                break
+
+                            if not process.is_alive():
+                                if exit_grace_started is None:
+                                    exit_grace_started = time.time()
+                                elif time.time() - exit_grace_started >= 2.0:
+                                    if not attempt_completed:
+                                        failure_type = "EnumerationProcessExited"
+                                        failure_message = f"Enumerator process exited with code {process.exitcode}"
+                                        retryable_failure = True
+                                        counters.record_enumeration_process_failure()
+                                        with source_stats_lock:
+                                            source_stats[source.source_id]["EnumerationProcessFailures"] += 1
+                                    break
+                            else:
+                                exit_grace_started = None
+                    except (EOFError, BrokenPipeError, OSError) as exc:
+                        failure_type = "EnumerationProcessCommunicationFailure"
+                        failure_message = f"{type(exc).__name__}: {exc}"
+                        retryable_failure = True
+                        counters.record_enumeration_process_failure()
                         with source_stats_lock:
-                            stats = source_stats[source.source_id]
-                            stats["FilesEnumerated"] += 1
-                            stats["BytesEnumerated"] += max(size, 0)
-                            if is_candidate:
-                                stats["CandidatesDiscovered"] += 1
-                        if not is_candidate:
-                            continue
+                            source_stats[source.source_id]["EnumerationProcessFailures"] += 1
+                    finally:
+                        with enum_runtime_lock:
+                            enum_runtime.pop(source.source_id, None)
                         try:
-                            relative = os.path.relpath(path, source.unc_path)
+                            parent_conn.close()
                         except Exception:
-                            relative = name
-                        candidate_queue.put(
-                            Candidate(
-                                source=source,
-                                file_path=path,
-                                relative_path=relative,
-                                extension=extension,
-                                category=category,
-                                file_size_bytes=size,
-                                modified_time=modified,
-                            )
+                            pass
+                        if process.is_alive():
+                            process.terminate()
+                        process.join(timeout=10)
+                        if process.is_alive():
+                            try:
+                                process.kill()
+                            except Exception:
+                                pass
+                            process.join(timeout=5)
+                        try:
+                            process.close()
+                        except Exception:
+                            pass
+
+                    if completed:
+                        break
+
+                    if failure_type:
+                        record_enumeration_error(
+                            source,
+                            current_path,
+                            failure_type,
+                            failure_message + (f" | {fatal_traceback}" if fatal_traceback else ""),
                         )
-            finally:
-                with counters.lock:
-                    counters.sources_active -= 1
-                    counters.sources_completed += 1
+
+                    if source_found and retryable_failure and attempt < args.max_enumeration_retries:
+                        attempt += 1
+                        counters.record_enumeration_retry()
+                        with source_stats_lock:
+                            source_stats[source.source_id]["EnumerationRetries"] += 1
+                            source_stats[source.source_id]["EnumerationStatus"] = "RetryPending"
+                        logging.warning(
+                            "Retrying enumeration source_id=%s after %.1f seconds because of %s",
+                            source.source_id,
+                            args.enumeration_retry_delay_seconds,
+                            failure_type or "enumeration failure",
+                        )
+                        stop_event.wait(args.enumeration_retry_delay_seconds)
+                        with source_stats_lock:
+                            source_stats[source.source_id]["EnumerationStatus"] = "Enumerating"
+                        continue
+                    break
+
                 with source_stats_lock:
                     stats = source_stats[source.source_id]
-                    stats["EnumerationCompleted"] = dt.datetime.now().isoformat(timespec="seconds")
-                    if not source_found:
-                        stats["EnumerationStatus"] = "SourceNotFound"
-                    elif stats["EnumerationErrors"]:
-                        stats["EnumerationStatus"] = "CompletedWithErrors"
+                    if completed:
+                        final_status = "CompletedWithErrors" if stats["EnumerationErrors"] else "Completed"
+                    elif not source_found:
+                        final_status = "SourceNotFound"
+                    elif source_access_denied:
+                        final_status = "SourceAccessDenied"
+                    elif stats["EnumerationTimeouts"]:
+                        final_status = "EnumerationTimedOut"
                     else:
-                        stats["EnumerationStatus"] = "Completed"
+                        final_status = "EnumerationFailed"
+                    stats["EnumerationStatus"] = final_status
+            except BaseException as exc:
+                counters.record_enumeration_process_failure()
+                record_enumeration_error(
+                    source,
+                    source.unc_path,
+                    "EnumeratorSupervisorFailure",
+                    f"{type(exc).__name__}: {exc} | {traceback.format_exc()}",
+                )
+                logging.exception("Enumerator supervisor failed for source_id=%s", source.source_id)
+                with source_stats_lock:
+                    source_stats[source.source_id]["EnumerationStatus"] = "EnumerationFailed"
+            finally:
+                with counters.lock:
+                    counters.sources_active = max(counters.sources_active - 1, 0)
+                    counters.sources_completed += 1
+                with source_stats_lock:
+                    source_stats[source.source_id]["EnumerationCompleted"] = dt.datetime.now().isoformat(timespec="seconds")
                 source_queue.task_done()
 
     def make_failure_result(
@@ -1449,7 +1819,6 @@ def scan_sources(
     for thread in enumerators:
         thread.start()
 
-    ctx = mp.get_context("spawn")
     workers: Dict[int, Dict[str, Any]] = {}
     worker_sequence = 0
     restart_count = 0
@@ -1728,6 +2097,24 @@ def scan_sources(
                     start_worker(restarted=True)
 
         alive_enumerators = any(thread.is_alive() for thread in enumerators)
+        with enum_runtime_lock:
+            enum_slots = list(enum_runtime.items())
+        enum_alive = sum(1 for _source_id, slot in enum_slots if slot["process"].is_alive())
+        enum_oldest_source = ""
+        enum_oldest_path_id = ""
+        enum_oldest_seconds = 0.0
+        for source_id, slot in enum_slots:
+            heartbeat_age = max(time.time() - float(slot["heartbeat"].value), 0.0)
+            if heartbeat_age >= enum_oldest_seconds:
+                enum_oldest_seconds = heartbeat_age
+                enum_oldest_source = source_id
+                enum_oldest_path_id = file_identifier(slot.get("path") or source_id)
+        counters.set_enumerator_runtime(
+            alive=enum_alive,
+            oldest_seconds=enum_oldest_seconds,
+            oldest_source_id=enum_oldest_source,
+            oldest_path_identifier=enum_oldest_path_id,
+        )
         snap = counters.snapshot()
         outstanding = max(int(snap["candidates_discovered"]) - int(snap["candidates_processed"]), 0)
         inflight_slots = [slot for slot in workers.values() if slot.get("task")]
@@ -1764,7 +2151,16 @@ def scan_sources(
                 "DeferredRetries": len(retry_heap),
                 "OutstandingCandidates": outstanding,
                 "EnumeratorsConfigured": len(enumerators),
+                "EnumeratorProcessesAlive": snap["enumerator_processes_alive"],
                 "EnumeratorsActive": snap["sources_active"],
+                "EnumerationTimeouts": snap["enumeration_timeouts"],
+                "EnumerationRetries": snap["enumeration_retries"],
+                "EnumerationProcessFailures": snap["enumeration_process_failures"],
+                "EnumerationCircuitBreakerTrips": snap["enumeration_circuit_breaker_trips"],
+                "OldestEnumerationHeartbeatAgeSeconds": round(float(snap["oldest_enumeration_seconds"]), 1),
+                "OldestEnumerationSourceId": snap["oldest_enumeration_source_id"],
+                "OldestEnumerationPathIdentifier": snap["oldest_enumeration_path_identifier"],
+                "EnumerationCircuitBreakerOpen": bool(enum_circuit_open_until[0] > time.time()),
                 "ProcessorsConfigured": args.max_processors,
                 "ProcessorsAlive": snap["processor_threads_alive"],
                 "ProcessorsInFlight": snap["processing_inflight"],
@@ -1790,12 +2186,16 @@ def scan_sources(
             }
             pipeline_rows.append(row)
             logging.info(
-                "Pipeline sample queue=%s/%s deferred=%s outstanding=%s enumerators_active=%s processors_alive=%s processors_inflight=%s oldest_inflight_s=%.1f sources=%s/%s files=%s candidates=%s processed=%s timeouts=%s retries=%s circuit_trips=%s last_progress_s=%s",
+                "Pipeline sample queue=%s/%s deferred=%s outstanding=%s enumerators_active=%s enum_processes_alive=%s enum_oldest_heartbeat_s=%.1f enum_timeouts=%s enum_retries=%s processors_alive=%s processors_inflight=%s oldest_inflight_s=%.1f sources=%s/%s files=%s candidates=%s processed=%s timeouts=%s retries=%s circuit_trips=%s last_progress_s=%s",
                 queue_depth,
                 candidate_queue.maxsize,
                 len(retry_heap),
                 outstanding,
                 snap["sources_active"],
+                snap["enumerator_processes_alive"],
+                snap["oldest_enumeration_seconds"],
+                snap["enumeration_timeouts"],
+                snap["enumeration_retries"],
                 snap["processor_threads_alive"],
                 snap["processing_inflight"],
                 oldest_seconds,
@@ -1854,6 +2254,7 @@ def scan_sources(
         alive=0, inflight=0, queue_depth=0, queue_capacity=candidate_queue.maxsize,
         deferred_retries=0, outstanding=0,
     )
+    counters.set_enumerator_runtime(alive=0)
 
     snap = counters.snapshot()
     pipeline_rows.append(
@@ -1867,7 +2268,16 @@ def scan_sources(
             "DeferredRetries": 0,
             "OutstandingCandidates": 0,
             "EnumeratorsConfigured": len(enumerators),
+            "EnumeratorProcessesAlive": 0,
             "EnumeratorsActive": 0,
+            "EnumerationTimeouts": snap["enumeration_timeouts"],
+            "EnumerationRetries": snap["enumeration_retries"],
+            "EnumerationProcessFailures": snap["enumeration_process_failures"],
+            "EnumerationCircuitBreakerTrips": snap["enumeration_circuit_breaker_trips"],
+            "OldestEnumerationHeartbeatAgeSeconds": 0,
+            "OldestEnumerationSourceId": "",
+            "OldestEnumerationPathIdentifier": "",
+            "EnumerationCircuitBreakerOpen": False,
             "ProcessorsConfigured": args.max_processors,
             "ProcessorsAlive": 0,
             "ProcessorsInFlight": 0,
@@ -2357,6 +2767,12 @@ def runtime_statistics(
         ("MaxProcessors", args.max_processors),
         ("QueueSize", args.queue_size),
         ("StallWarningSeconds", args.stall_warning_seconds),
+        ("EnumerationTimeoutSeconds", args.enumeration_timeout_seconds),
+        ("MaxEnumerationRetries", args.max_enumeration_retries),
+        ("EnumerationRetryDelaySeconds", args.enumeration_retry_delay_seconds),
+        ("EnumerationCircuitBreakerTimeouts", args.enumeration_circuit_breaker_timeouts or max(1, math.ceil(args.max_enumerators / 2))),
+        ("EnumerationCircuitBreakerWindowSeconds", args.enumeration_circuit_breaker_window_seconds),
+        ("EnumerationCircuitBreakerCooldownSeconds", args.enumeration_circuit_breaker_cooldown_seconds),
         ("FileTimeoutSeconds", args.file_timeout_seconds),
         ("MaxFileRetries", args.max_file_retries),
         ("RetryDelaySeconds", args.retry_delay_seconds),
@@ -2374,6 +2790,11 @@ def runtime_statistics(
         ("FilesWithExceptionsOrEstimates", int((detail["exception_category"].fillna("").astype(str).str.len() > 0).sum()) if not detail.empty else 0),
         ("QueueDepthPeak", snap["queue_peak"]),
         ("OverlappingSourceDuplicateFilesSkipped", snap.get("overlapping_source_duplicates", 0)),
+        ("EnumeratorProcessesAliveAtCompletion", snap.get("enumerator_processes_alive", 0)),
+        ("EnumerationTimeouts", snap.get("enumeration_timeouts", 0)),
+        ("EnumerationRetries", snap.get("enumeration_retries", 0)),
+        ("EnumerationProcessFailures", snap.get("enumeration_process_failures", 0)),
+        ("EnumerationCircuitBreakerTrips", snap.get("enumeration_circuit_breaker_trips", 0)),
         ("ProcessorProcessesAliveAtCompletion", snap.get("processor_threads_alive", 0)),
         ("ProcessorUnhandledItemFailures", snap.get("processor_unhandled_item_failures", 0)),
         ("ProcessorThreadFailures", snap.get("processor_thread_failures", 0)),
@@ -2445,6 +2866,13 @@ def main() -> int:
     parser.add_argument("--log-sample-seconds", type=float, default=30)
     parser.add_argument("--resource-sample-seconds", type=float, default=30)
     parser.add_argument("--stall-warning-seconds", type=float, default=300, help="Warn whenever outstanding work makes no completion progress for this many seconds")
+    parser.add_argument("--enumeration-timeout-seconds", type=float, default=900, help="Terminate one source enumerator after this many seconds without a heartbeat")
+    parser.add_argument("--max-enumeration-retries", type=int, default=1, help="Retries for a source after enumeration timeout or process failure")
+    parser.add_argument("--enumeration-retry-delay-seconds", type=float, default=300, help="Delay before retrying a failed or timed-out source enumeration")
+    parser.add_argument("--enumeration-circuit-breaker-timeouts", type=int, default=0, help="Enumeration timeouts within the circuit window that pause new source attempts; 0 means half the enumerators")
+    parser.add_argument("--enumeration-circuit-breaker-window-seconds", type=float, default=120)
+    parser.add_argument("--enumeration-circuit-breaker-cooldown-seconds", type=float, default=300)
+    parser.add_argument("--enumeration-batch-size", type=int, default=250, help=argparse.SUPPRESS)
     parser.add_argument("--file-timeout-seconds", type=float, default=900, help="Hard timeout for one file inspection before its isolated process is terminated")
     parser.add_argument("--max-file-retries", type=int, default=1, help="Deferred retries after a timeout or processor failure")
     parser.add_argument("--retry-delay-seconds", type=float, default=300, help="Delay before retrying a timed-out file")
@@ -2463,10 +2891,17 @@ def main() -> int:
         parser.error("--max-processors and --max-enumerators must be at least 1")
     if args.queue_size < 1:
         parser.error("--queue-size must be at least 1")
-    if args.max_processor_restarts < 0 or args.max_file_retries < 0 or args.circuit_breaker_timeouts < 0:
+    if (args.max_processor_restarts < 0 or args.max_file_retries < 0 or args.circuit_breaker_timeouts < 0
+            or args.max_enumeration_retries < 0 or args.enumeration_circuit_breaker_timeouts < 0):
         parser.error("restart, retry, and circuit-breaker counts cannot be negative")
     if args.file_timeout_seconds < 10 or args.retry_delay_seconds < 0:
         parser.error("--file-timeout-seconds must be at least 10 and --retry-delay-seconds cannot be negative")
+    if args.enumeration_timeout_seconds < 10 or args.enumeration_retry_delay_seconds < 0:
+        parser.error("--enumeration-timeout-seconds must be at least 10 and --enumeration-retry-delay-seconds cannot be negative")
+    if args.enumeration_circuit_breaker_window_seconds < 10 or args.enumeration_circuit_breaker_cooldown_seconds < 1:
+        parser.error("enumeration circuit-breaker window must be at least 10 seconds and cooldown at least 1 second")
+    if args.enumeration_batch_size < 1:
+        parser.error("--enumeration-batch-size must be at least 1")
     if args.circuit_breaker_window_seconds < 10 or args.circuit_breaker_cooldown_seconds < 1:
         parser.error("circuit-breaker window must be at least 10 seconds and cooldown at least 1 second")
     if args.ocr_transaction_cost < 0:
@@ -2479,13 +2914,13 @@ def main() -> int:
 
     start = dt.datetime.now()
     stamp = start.strftime("%Y%m%d_%H%M%S")
-    output_path = Path(args.output) if args.output else Path(f"Purview_Migration_OCR_Cost_v12_{stamp}.xlsx")
+    output_path = Path(args.output) if args.output else Path(f"Purview_Migration_OCR_Cost_v121_{stamp}.xlsx")
     log_dir = Path(args.log_dir)
     log_path = setup_logging(log_dir, args.verbose)
-    resource_csv = log_dir / f"ResourceMetrics_MigrationOCR_v12_{stamp}.csv"
-    hash_db = log_dir / f"EmbeddedImageHashes_v12_{stamp}.sqlite"
+    resource_csv = log_dir / f"ResourceMetrics_MigrationOCR_v121_{stamp}.csv"
+    hash_db = log_dir / f"EmbeddedImageHashes_v121_{stamp}.sqlite"
     counters = Counters()
-    monitor = ResourceMonitor(resource_csv, args.resource_sample_seconds, counters, args.max_processors)
+    monitor = ResourceMonitor(resource_csv, args.resource_sample_seconds, counters, args.max_processors, args.max_enumerators)
     dedup_store = DedupStore(hash_db)
     monitor.start()
     try:
