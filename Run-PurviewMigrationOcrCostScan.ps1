@@ -1,13 +1,15 @@
 <#
-Purview Migration OCR Cost Scanner v1.1 launcher
+Purview Migration OCR Cost Scanner v1.2 launcher
 
-Companion to the Purview PDF Readiness Scanner. It inventories SharePoint-bound
-Office and image files, counts embedded Office images, measures TIFF pages, and
-produces lower-bound, planning, and conservative OCR transaction estimates.
+V1.2 uses Source_Locations.csv with a required UNC_Path header by default. It
+runs Office/image inspection in supervised child processes so a blocked SMB read
+can be timed out, retried, and isolated without freezing the entire scan.
 #>
 [CmdletBinding()]
 param(
-    [string]$GatekeepersPath = ".\Gatekeepers.xlsx",
+    [Alias("GatekeepersPath")]
+    [string]$SourceLocationsPath = ".\Source_Locations.csv",
+    [string]$SourceSheet = "",
     [string]$OutputPath = "",
     [string]$LogDir = ".\Logs",
     [string]$PdfWorkbook = "",
@@ -17,7 +19,13 @@ param(
     [double]$LogSampleSeconds = 30,
     [double]$ResourceSampleSeconds = 30,
     [double]$StallWarningSeconds = 300,
-    [int]$MaxProcessorRestarts = 100,
+    [double]$FileTimeoutSeconds = 900,
+    [int]$MaxFileRetries = 1,
+    [double]$RetryDelaySeconds = 300,
+    [int]$CircuitBreakerTimeouts = 0,
+    [double]$CircuitBreakerWindowSeconds = 120,
+    [double]$CircuitBreakerCooldownSeconds = 300,
+    [int]$MaxProcessorRestarts = 500,
     [double]$OcrTransactionCost = 0.001,
     [int]$IncludedMonthlyCapacity = 0,
     [int]$MigrationMonths = 1,
@@ -63,7 +71,7 @@ if ([string]::IsNullOrWhiteSpace($Python)) {
 }
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Scanner = Join-Path $Root "Purview_Migration_OCR_Cost_Scanner_v1_1.py"
+$Scanner = Join-Path $Root "Purview_Migration_OCR_Cost_Scanner_v1_2.py"
 $Requirements = Join-Path $Root "requirements.txt"
 
 Write-Status "Using Python command: $Python"
@@ -72,7 +80,7 @@ Invoke-Expression "$Python -m pip install --upgrade -r `"$Requirements`""
 
 $Arguments = @(
     "`"$Scanner`"",
-    "--gatekeepers", "`"$GatekeepersPath`"",
+    "--source-locations", "`"$SourceLocationsPath`"",
     "--log-dir", "`"$LogDir`"",
     "--max-processors", $MaxProcessors,
     "--max-enumerators", $MaxEnumerators,
@@ -80,12 +88,21 @@ $Arguments = @(
     "--log-sample-seconds", $LogSampleSeconds,
     "--resource-sample-seconds", $ResourceSampleSeconds,
     "--stall-warning-seconds", $StallWarningSeconds,
+    "--file-timeout-seconds", $FileTimeoutSeconds,
+    "--max-file-retries", $MaxFileRetries,
+    "--retry-delay-seconds", $RetryDelaySeconds,
+    "--circuit-breaker-timeouts", $CircuitBreakerTimeouts,
+    "--circuit-breaker-window-seconds", $CircuitBreakerWindowSeconds,
+    "--circuit-breaker-cooldown-seconds", $CircuitBreakerCooldownSeconds,
     "--max-processor-restarts", $MaxProcessorRestarts,
     "--ocr-transaction-cost", $OcrTransactionCost,
     "--included-monthly-capacity", $IncludedMonthlyCapacity,
     "--migration-months", $MigrationMonths
 )
 
+if (-not [string]::IsNullOrWhiteSpace($SourceSheet)) {
+    $Arguments += @("--sheet", "`"$SourceSheet`"")
+}
 if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
     $Arguments += @("--output", "`"$OutputPath`"")
 }

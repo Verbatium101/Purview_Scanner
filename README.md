@@ -1,213 +1,177 @@
-# Purview Migration OCR Cost Scanner v1.1
+# Purview Migration OCR Cost Scanner v1.2
 
 ## Purpose
 
-This is a standalone companion to the **Purview PDF Readiness Scanner v3.3.2**. It uses the same `Gatekeepers.xlsx` source list and estimates Microsoft Purview / SharePoint optical character recognition (OCR) transaction exposure for non-PDF migration content:
+This is the non-PDF companion to the **Purview PDF Readiness Scanner v3.3.2**. It inventories SharePoint-bound Office and image files and estimates OCR transaction exposure for:
 
-- Standalone image files supported by SharePoint and OneDrive OCR.
+- Standalone image files.
 - Multipage TIF/TIFF files.
-- Embedded images in DOCX, PPTX, and XLSX files.
-- Potential embedded-image exposure in macro-enabled and template OOXML variants.
-- Inventory counts for legacy Office files, PDFs, and all other file types.
+- Embedded images in DOCX, PPTX, and XLSX.
+- Separately labeled exposure in macro-enabled and template OOXML variants.
+- Optional combined reporting from a completed PDF scanner workbook.
 
-The PDF scanner remains unchanged. This separation reduces regression risk and lets the two scanners run independently or be combined at the reporting layer.
+The scanner opens source files read-only. It does not save, rename, move, delete, repair, or update source files.
 
+## V1.2 changes
 
-## V1.1 worker-reliability correction
+V1.2 is a reliability release based on the July 2026 enterprise pilot.
 
-V1.0 could lose all processor capacity if an exception occurred after normal file inspection, most notably while updating the SQLite embedded-image de-duplication store. The exception was outside the per-file exception boundary, so a processor thread terminated. Repeated occurrences could eventually terminate every processor while the enumerators continued filling the queue. Python thread tracebacks were written to the console stream rather than the scanner log, making the run look frozen.
+### Exception-preservation fix
 
-V1.1 changes that behavior:
+V1.1 could replace a real file-access or inspection exception with:
 
-- Unexpected processor-stage failures are captured per file and written to the scanner log with a traceback.
-- A failed file is recorded as `ProcessorUnhandledFailure`; the processor continues with the next queued file.
-- Unexpectedly exited processor threads are automatically replaced, up to `MaxProcessorRestarts`.
-- SQLite writes use a 30-second busy timeout, explicit transactions, rollback, and retry.
-- A persistent de-duplication database failure disables only the corpus-wide de-duplication scenario. Per-document and gross transaction counts continue.
-- A partial hash database is never presented as a valid corpus-deduplicated lower bound. The report substitutes the document-deduplicated planning count and explains why.
-- The log and Resource Metrics CSV now record processors alive, in-flight work, worker failures, restarts, de-duplication failures, and seconds since the last completed candidate.
-- A warning is emitted when queued work has made no completion progress for the configured stall interval.
-
-New launcher parameters:
-
-```powershell
--StallWarningSeconds 300 `
--MaxProcessorRestarts 100
+```text
+UnboundLocalError: cannot access local variable 'exc'
 ```
 
-The scanner still opens source files read-only and does not modify source creation or modified timestamps.
+Python clears an exception variable after its `except` block. V1.2 stores the exception text inside the block and retains the actual category and message, such as `AccessDenied`, `MissingFile`, `FileSystemError`, or `UnexpectedProcessingFailure`.
 
-## Microsoft billing basis used
+### SMB-stall containment
 
-The v1.1 model is based on Microsoft Learn documentation reviewed in July 2026:
+The pilot showed all 16 processor threads blocked in SMB/file I/O for about 15 hours. A Python thread blocked inside a Windows SMB call cannot be safely cancelled. V1.2 therefore replaces processing threads with **supervised child processes**:
 
-- SharePoint and OneDrive OCR supports standalone image formats and embedded images in DOCX, PPTX, and XLSX.
-- Images must be less than 50 MB and between 50 x 50 and 16,000 x 16,000 pixels.
-- OCR is priced at **USD $0.001 per transaction** by default.
-- The current pricing table bills JPEG, JPG, PNG, and BMP by page/image and PDF, TIF, and TIFF by page.
-- Microsoft documents de-duplication for Office embedded images, but it does not publish enough scope detail to guarantee an exact pre-migration de-duplicated bill.
-- Standalone images in SharePoint and OneDrive do not receive the documented caching behavior used for some embedded content.
-- Processing can occur again when files or images are changed.
+1. Each child process handles one file at a time.
+2. The parent records the assigned file identifier, source identifier, extension, and start time.
+3. If a file exceeds `FileTimeoutSeconds`, the parent terminates that process.
+4. The file is deferred and retried up to `MaxFileRetries`.
+5. A replacement process continues with other work.
+6. If several processes time out together, the SMB circuit breaker pauses all processing, recycles the process pool, waits for a cooldown, and resumes.
+7. A file that still cannot complete is retained as `SMBReadTimeout` and receives an estimated transaction count where the format permits it.
 
-Official references:
+The default policy is:
 
-- https://learn.microsoft.com/en-us/microsoft-365/documentprocessing/ocr-overview
-- https://learn.microsoft.com/en-us/purview/ocr-learn-about
-- https://learn.microsoft.com/en-us/microsoft-365/documentprocessing/syntex-pay-as-you-go-services
-- https://learn.microsoft.com/en-us/microsoft-365/documentprocessing/promo-syntex
+| Setting | Default |
+|---|---:|
+| File timeout | 900 seconds / 15 minutes |
+| File retries | 1 |
+| Retry delay | 300 seconds / 5 minutes |
+| Circuit trip threshold | Half the configured processors, minimum 2 |
+| Circuit observation window | 120 seconds |
+| Circuit cooldown | 300 seconds / 5 minutes |
+| Maximum processor replacements | 500 |
 
-Microsoft currently documents 2,500 OCR pages of included monthly capacity through December 2026 for eligible tenants with pay-as-you-go configured. Because that capacity may be consumed by other tenant activity and is time-limited, the scanner defaults to **zero assumed included capacity**. It can be supplied explicitly when appropriate.
+With the defaults, a persistent SMB event is bounded to roughly 35 minutes for an individual file rather than allowing a worker to remain blocked overnight.
 
-## Transaction scenarios
+### Correct stall detection
 
-The workbook reports three main non-PDF scenarios.
+V1.1 warned only when reported queue depth was greater than zero. Queue depth was stale during the pilot, so the warning did not fire even though thousands of candidates were outstanding.
 
-### Corpus-deduplicated lower bound
+V1.2 uses:
 
-- Each eligible standalone image is counted once.
-- Each eligible TIFF page is counted once.
-- Repeated Office image bytes are counted once across the entire scanned corpus.
-
-This is useful as a lower bound. It is not presented as a guaranteed Microsoft billing result because Microsoft does not document the full scope and duration of SharePoint Office-image de-duplication.
-
-### Document-deduplicated planning estimate
-
-- Each eligible standalone image is counted once.
-- Each eligible TIFF page is counted once.
-- Repeated Office image bytes are counted once within each Office document.
-
-This is the recommended planning scenario. It recognizes Office image de-duplication without assuming that a repeated logo is always de-duplicated across unrelated documents and libraries.
-
-### Gross conservative estimate
-
-- Each eligible standalone image and TIFF page is counted.
-- Every eligible, assumed eligible, or unverified Office media object is counted without de-duplication credit.
-
-This is the upper planning scenario, not a prediction that Microsoft will necessarily bill every occurrence.
-
-## File treatment
-
-### Documented Office formats
-
-The documented baseline includes:
-
-- `.docx`
-- `.pptx`
-- `.xlsx`
-
-The scanner opens the OOXML package read-only and inspects media objects under:
-
-- `word/media/`
-- `ppt/media/`
-- `xl/media/`
-
-It hashes embedded image bytes to identify repeated images without extracting or modifying the source document.
-
-### Unverified OOXML variants
-
-The scanner also inspects formats such as `.docm`, `.xlsm`, `.pptm`, `.dotx`, `.potx`, and related OOXML variants. Microsoft’s SharePoint OCR documentation specifically names DOCX, PPTX, and XLSX, so variant results are reported separately and are not silently included in the documented baseline.
-
-### Legacy Office formats
-
-Legacy binary files such as `.doc`, `.xls`, and `.ppt` are inventoried, but no embedded-image OCR transactions are assigned. Their binary structures do not provide a safe, dependency-free, enterprise-scale image count, and Microsoft’s SharePoint embedded-image OCR list does not explicitly include them.
-
-These files can still have natively extractable Office text for classification. The exclusion applies only to this OCR transaction estimate.
-
-### Standalone images
-
-The scanner recognizes Microsoft’s documented SharePoint and OneDrive image extensions. For locally readable formats it validates file size and dimensions.
-
-- Common raster image: one transaction.
-- TIF/TIFF: one transaction per measured frame/page.
-- Supported RAW or HEIC/HEIF file that the local decoder cannot inspect: one transaction with medium confidence, based on the documented extension.
-- Image outside the documented size or dimension limits: zero estimated transactions and a visible ineligibility status.
-
-### Unreadable TIFF files
-
-When TIFF page count cannot be read, the scanner estimates pages using the arithmetic average of comparable readable TIFF files and uses the maximum observed page count in that cohort for the conservative scenario.
-
-### Office inspection errors
-
-When a DOCX, PPTX, or XLSX package cannot be opened, the scanner retains the exception and estimates embedded-image exposure using comparable successfully inspected Office files. The cohort order is:
-
-1. Same source, extension, and size band.
-2. Same extension and size band across sources.
-3. Same Office extension.
-4. Same Office support category.
-
-If no comparison population exists, the exception remains unestimated rather than receiving an invented count.
-
-## Combining PDF results
-
-Use `-PdfWorkbook` to import a completed v3.3.2 PDF scanner workbook. The companion scanner reads:
-
-- `Purview OCR Exposure`
-- `Team OCR Exposure`, when available
-
-The output then includes combined migration planning and conservative scenarios.
-
-The PDF workbook is read only. It is not modified.
-
-## Included monthly capacity
-
-The launcher supports:
-
-- `-IncludedMonthlyCapacity`
-- `-MigrationMonths`
-
-For example, during the currently documented promotional period:
-
-```powershell
--IncludedMonthlyCapacity 2500 `
--MigrationMonths 3
+```text
+OutstandingCandidates = CandidateFilesDiscovered - CandidateFilesProcessed
 ```
 
-Capacity-adjusted rows are shown separately. They assume all supplied capacity remains available for this migration, so they should not replace the gross transaction scenarios in budget approvals.
+Warnings and metrics now include:
+
+- Outstanding candidates.
+- Deferred retries.
+- Processes alive and in flight.
+- Seconds since the last completed candidate.
+- Oldest in-flight age.
+- Oldest in-flight file identifier, source identifier, and extension.
+- Processing timeouts and retries.
+- Circuit-breaker state and trip count.
+
+Document names are not required for these diagnostics.
+
+## Source locations input
+
+The preferred input is:
+
+```text
+Source_Locations.csv
+```
+
+with one required header:
+
+```csv
+UNC_Path
+\\server\share\department-one
+\\server\share\department-two
+```
+
+A CSV file does not contain worksheets. Put all 110+ source locations in the one CSV table under `UNC_Path`.
+
+For compatibility, `.xlsx` and `.xlsm` source files are also supported. When no worksheet is specified, the scanner prefers a worksheet named `Sources` and otherwise uses the first worksheet.
+
+Duplicate UNC paths and blank rows are skipped. A warning is logged for duplicate paths.
 
 ## Recommended command
 
 ```powershell
-.\Run-PurviewMigrationOcrCostScan_v1_1.ps1 `
-  -GatekeepersPath "D:\PDF_Scanner\Gatekeepers.xlsx" `
+.\Run-PurviewMigrationOcrCostScan_v1_2.ps1 `
+  -SourceLocationsPath "D:\PDF_Scanner\Source_Locations.csv" `
   -PdfWorkbook "D:\PDF_Scanner\Purview_PDF_Readiness_v332_Final.xlsx" `
-  -OutputPath "D:\PDF_Scanner\Purview_Migration_OCR_Cost_v11.xlsx" `
+  -OutputPath "D:\PDF_Scanner\Purview_Migration_OCR_Cost_v12.xlsx" `
   -LogDir "D:\PDF_Scanner\Logs" `
   -MaxEnumerators 12 `
   -MaxProcessors 16 `
   -QueueSize 20000 `
   -StallWarningSeconds 300 `
-  -MaxProcessorRestarts 100 `
-  -OcrTransactionCost 0.001 `
-  -IncludedMonthlyCapacity 0
+  -FileTimeoutSeconds 900 `
+  -MaxFileRetries 1 `
+  -RetryDelaySeconds 300 `
+  -CircuitBreakerTimeouts 0 `
+  -CircuitBreakerWindowSeconds 120 `
+  -CircuitBreakerCooldownSeconds 300 `
+  -MaxProcessorRestarts 500 `
+  -OcrTransactionCost 0.001
 ```
 
-Add `-IncludeDocumentNames` when path-level audit detail is required. Without it, detailed worksheets retain stable file identifiers but omit document names and paths.
+`-CircuitBreakerTimeouts 0` automatically uses half of `MaxProcessors`, with a minimum of two.
+
+Keep `LogDir`, the output workbook, and the SQLite database on a local server disk rather than an SMB share.
+
+## How timed-out files affect cost
+
+- DOCX, PPTX, XLSX, and inspected OOXML variants use the existing comparable-document cohort estimate.
+- Non-TIFF supported standalone images receive one estimated transaction by documented extension.
+- TIF/TIFF files use the readable-TIFF page cohort estimate.
+- The original timeout or processor exception remains visible in the detail and Exceptions worksheets.
+- The scanner never silently treats an unscanned eligible file as zero cost.
+
+## Source coverage
+
+The new **Source Coverage** worksheet contains one row for every loaded source:
+
+- Source ID and UNC path.
+- Enumeration status.
+- Start and completion time.
+- Files and candidates discovered.
+- Total source size.
+- Enumeration error count.
+
+For a full run, confirm that the row count matches the normalized CSV and that every source is `Completed` or has an explained error status.
 
 ## Workbook worksheets
 
-- **Migration Cost Summary** — lower-bound, planning, conservative, PDF-imported, combined, and optional capacity-adjusted scenarios.
-- **Imported PDF Exposure** — original PDF exposure rows when a PDF workbook is supplied.
-- **Team Cost Summary** — non-PDF and imported PDF estimates by team.
-- **Folder Cost Summary** — source path and gatekeeper rollups.
-- **File Type Inventory** — count and size of every enumerated extension, including files outside OCR scope.
-- **Office Document Detail** — embedded-image counts, eligibility, de-duplication, confidence, and estimates.
-- **Image File Detail** — standalone image and TIFF measurements.
-- **Duplicate Image Summary** — repeated embedded image hashes and document counts.
-- **Exceptions** — access, package, decoder, and page-count issues.
-- **Source Errors** — source enumeration failures.
-- **Pipeline Metrics** — timed queue and worker measurements.
-- **Resource Metrics** — CPU, memory, queue, processors alive/in-flight, worker failures, restarts, de-duplication failures, and time since last progress.
-- **Runtime Statistics** — run configuration and totals.
+- **Migration Cost Summary**
+- **Imported PDF Exposure**, when supplied
+- **Team Cost Summary**
+- **Folder Cost Summary**
+- **File Type Inventory**
+- **Office Document Detail**
+- **Image File Detail**
+- **Duplicate Image Summary**
+- **Exceptions**
+- **Source Coverage**
+- **Source Errors**
+- **Pipeline Metrics**
+- **Resource Metrics**
+- **Runtime Statistics**
 
-## Runtime files
+## Operational interpretation
 
-The log directory also receives:
+A circuit-breaker trip does not automatically prove that a document is corrupt. It indicates that several isolated processors exceeded the SMB/read deadline close together. Check file-server, DFS, storage, antivirus, network, and Windows event logs for the same period.
 
-- A timestamped scanner log.
-- A timestamped resource metrics CSV.
-- A SQLite embedded-image hash database retained for audit and corpus de-duplication evidence.
+A small number of isolated timeouts usually indicates unusually slow or problematic files. A cluster of timeouts across several workers usually indicates a share, network, storage, or SMB-client incident.
 
-The SQLite database contains hashes and counts only. It does not contain source image bytes.
+Do not set `FileTimeoutSeconds` aggressively low for the full scan. Fifteen minutes is intentionally generous and should distinguish abnormal SMB blocking from large but valid Office packages. After the full run, the `OldestInFlightSeconds` distribution can be used to tune the timeout.
+
+## Remaining boundary
+
+V1.2 isolates **file inspection** from SMB hangs. Directory enumeration still uses standard Windows/Python directory traversal. The Source Coverage and Source Errors worksheets make enumeration gaps visible, but a directory-listing call blocked indefinitely by the operating system is not forcibly terminated in this release.
 
 ## Dependencies
 
@@ -216,26 +180,21 @@ The SQLite database contains hashes and counts only. It does not contain source 
 - psutil
 - Pillow
 
-HEIC/HEIF and some RAW files may not be locally decoded on every Windows/Python installation. They are still inventoried and estimated by documented extension when size is within the service limit.
+Python's built-in `sqlite3` and `multiprocessing` modules are used; no separate SQLite installation or database server is required.
 
 ## Validation completed
 
-The release was tested with:
-
-- DOCX, PPTX, and XLSX files containing embedded images.
-- Repeated images within and across Office documents.
-- A macro-enabled OOXML variant.
-- Standalone PNG and JPEG files.
-- A three-page TIFF.
-- An unreadable TIFF requiring a cohort estimate.
-- A locally undecodable RAW-format extension.
-- An invalid DOCX package requiring an Office-image estimate.
-- Legacy Office, PDF, and unrelated file inventory.
-- Import of a v3.3.2 PDF scanner workbook.
-- Included-capacity calculations.
 - Python syntax compilation.
 - Normal mixed Office/image processing.
-- Simulated persistent SQLite de-duplication failure while processing continued.
-- Simulated processor-stage `SystemExit` failures captured per file without worker loss.
+- `Source_Locations.csv` loading with `UNC_Path`.
+- Excel `Sources` worksheet compatibility.
+- Real `MissingFile` exception retained without `UnboundLocalError`.
+- Deliberately blocked file terminated at the hard timeout.
+- Timed-out process replaced while remaining files completed.
+- Deferred retry succeeded after the simulated SMB condition cleared.
+- Two simultaneous timeouts opened the circuit breaker, recycled the process pool, and completed all files after cooldown.
+- Timed-out standalone images receive a non-zero estimated transaction.
+- Candidate discovered and processed totals reconcile.
+- Source files remain read-only.
 
-PowerShell was not available in the build environment, so the launcher was validated statically rather than executed.
+PowerShell was not installed in the build environment, so the launcher was statically validated rather than executed.

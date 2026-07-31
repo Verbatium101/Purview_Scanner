@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Purview Migration OCR Cost Scanner v1.1
+Purview Migration OCR Cost Scanner v1.2
 
 Companion scanner for the Purview PDF Readiness Scanner. It inventories files that
 will be migrated to SharePoint and estimates OCR pay-as-you-go transactions for:
@@ -35,6 +35,8 @@ import hashlib
 import io
 import logging
 import math
+import heapq
+import multiprocessing as mp
 import os
 import platform
 import queue
@@ -87,7 +89,7 @@ try:
 except Exception:
     pass
 
-VERSION = "1.1"
+VERSION = "1.2"
 DEFAULT_OCR_TRANSACTION_COST = 0.001
 MAX_IMAGE_BYTES = 50 * 1024 * 1024  # Microsoft says images must be less than 50 MB.
 MIN_IMAGE_DIMENSION = 50
@@ -152,6 +154,8 @@ class Candidate:
     relative_path: str
     extension: str
     category: str
+    file_size_bytes: int = 0
+    modified_time: str = ""
 
 
 @dataclass
@@ -228,6 +232,15 @@ class Counters:
         self.processor_thread_failures = 0
         self.processor_restarts = 0
         self.dedup_write_failures = 0
+        self.processing_timeouts = 0
+        self.processing_retries = 0
+        self.circuit_breaker_trips = 0
+        self.deferred_retries = 0
+        self.outstanding_candidates = 0
+        self.oldest_inflight_seconds = 0.0
+        self.oldest_inflight_file_identifier = ""
+        self.oldest_inflight_source_id = ""
+        self.oldest_inflight_extension = ""
 
     def record_file(self, extension: str, size: int, category: str, is_candidate: bool) -> None:
         with self.lock:
@@ -269,6 +282,44 @@ class Counters:
         with self.lock:
             self.dedup_write_failures += 1
 
+    def record_processing_timeout(self) -> None:
+        with self.lock:
+            self.processing_timeouts += 1
+
+    def record_processing_retry(self) -> None:
+        with self.lock:
+            self.processing_retries += 1
+
+    def record_circuit_breaker_trip(self) -> None:
+        with self.lock:
+            self.circuit_breaker_trips += 1
+
+    def set_processor_runtime(
+        self,
+        alive: int,
+        inflight: int,
+        queue_depth: int,
+        queue_capacity: int,
+        deferred_retries: int,
+        outstanding: int,
+        oldest_seconds: float = 0.0,
+        oldest_identifier: str = "",
+        oldest_source_id: str = "",
+        oldest_extension: str = "",
+    ) -> None:
+        with self.lock:
+            self.processor_threads_alive = max(int(alive), 0)
+            self.processing_inflight = max(int(inflight), 0)
+            self.queue_current = max(int(queue_depth), 0)
+            self.queue_capacity = max(int(queue_capacity), 0)
+            self.queue_peak = max(self.queue_peak, self.queue_current)
+            self.deferred_retries = max(int(deferred_retries), 0)
+            self.outstanding_candidates = max(int(outstanding), 0)
+            self.oldest_inflight_seconds = max(float(oldest_seconds), 0.0)
+            self.oldest_inflight_file_identifier = oldest_identifier
+            self.oldest_inflight_source_id = oldest_source_id
+            self.oldest_inflight_extension = oldest_extension
+
     def set_queue(self, depth: int, capacity: int, inflight: int) -> None:
         with self.lock:
             self.queue_current = max(int(depth), 0)
@@ -301,6 +352,15 @@ class Counters:
                 "processor_thread_failures": self.processor_thread_failures,
                 "processor_restarts": self.processor_restarts,
                 "dedup_write_failures": self.dedup_write_failures,
+                "processing_timeouts": self.processing_timeouts,
+                "processing_retries": self.processing_retries,
+                "circuit_breaker_trips": self.circuit_breaker_trips,
+                "deferred_retries": self.deferred_retries,
+                "outstanding_candidates": self.outstanding_candidates,
+                "oldest_inflight_seconds": self.oldest_inflight_seconds,
+                "oldest_inflight_file_identifier": self.oldest_inflight_file_identifier,
+                "oldest_inflight_source_id": self.oldest_inflight_source_id,
+                "oldest_inflight_extension": self.oldest_inflight_extension,
             }
 
 
@@ -519,9 +579,11 @@ class ResourceMonitor:
         header = [
             "Timestamp", "CPUPercent", "MemoryPercent", "MemoryUsedGB", "MemoryAvailableGB",
             "ProcessorsConfigured", "ProcessorsAlive", "QueueDepth", "QueueCapacity", "QueueUtilizationPct",
-            "QueueDepthPeak", "ProcessorsInFlight", "ProcessorUnhandledItemFailures",
-            "ProcessorThreadFailures", "ProcessorRestarts", "DedupWriteFailures",
-            "SecondsSinceLastProcessed", "SourcesActive", "SourcesCompleted",
+            "QueueDepthPeak", "DeferredRetries", "OutstandingCandidates", "ProcessorsInFlight",
+            "ProcessorUnhandledItemFailures", "ProcessorProcessFailures", "ProcessorRestarts",
+            "ProcessingTimeouts", "ProcessingRetries", "CircuitBreakerTrips", "DedupWriteFailures",
+            "SecondsSinceLastProcessed", "OldestInFlightSeconds", "OldestInFlightFileIdentifier",
+            "OldestInFlightSourceId", "OldestInFlightExtension", "SourcesActive", "SourcesCompleted",
             "FilesEnumerated", "CandidateFilesDiscovered", "CandidateFilesProcessed",
         ]
         with open(self.path, "w", newline="", encoding="utf-8") as handle:
@@ -550,10 +612,13 @@ class ResourceMonitor:
             row = [
                 dt.datetime.now().isoformat(timespec="seconds"), cpu, mem.percent, used, available,
                 self.workers, snap["processor_threads_alive"], depth, capacity, utilization, snap["queue_peak"],
-                snap["processing_inflight"], snap["processor_unhandled_item_failures"],
-                snap["processor_thread_failures"], snap["processor_restarts"], snap["dedup_write_failures"],
-                seconds_since_last, snap["sources_active"], snap["sources_completed"],
-                snap["total_files"], snap["candidates_discovered"], snap["candidates_processed"],
+                snap["deferred_retries"], snap["outstanding_candidates"], snap["processing_inflight"],
+                snap["processor_unhandled_item_failures"], snap["processor_thread_failures"], snap["processor_restarts"],
+                snap["processing_timeouts"], snap["processing_retries"], snap["circuit_breaker_trips"], snap["dedup_write_failures"],
+                seconds_since_last, round(float(snap["oldest_inflight_seconds"]), 1),
+                snap["oldest_inflight_file_identifier"], snap["oldest_inflight_source_id"], snap["oldest_inflight_extension"],
+                snap["sources_active"], snap["sources_completed"], snap["total_files"],
+                snap["candidates_discovered"], snap["candidates_processed"],
             ]
             self.rows.append((cpu, float(mem.percent), used, available))
             with open(self.path, "a", newline="", encoding="utf-8") as handle:
@@ -588,7 +653,7 @@ class ResourceMonitor:
 
 def setup_logging(log_dir: Path, verbose: bool) -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
-    path = log_dir / f"PurviewMigrationOCRCost_v11_{dt.datetime.now():%Y%m%d_%H%M%S}.log"
+    path = log_dir / f"PurviewMigrationOCRCost_v12_{dt.datetime.now():%Y%m%d_%H%M%S}.log"
     level = logging.DEBUG if verbose else logging.INFO
     logging.basicConfig(
         level=level,
@@ -616,15 +681,38 @@ def find_column(columns: Iterable[str], required_terms: Sequence[str], fallback_
 
 
 def load_sources(path: Path, sheet: Optional[str] = None) -> List[Source]:
-    frame = pd.read_excel(path, sheet_name=sheet or 0, engine="openpyxl")
+    """Load normalized source locations.
+
+    Preferred V1.2 input is Source_Locations.csv with an UNC_Path header. CSV files
+    do not contain worksheets. Excel input remains supported; when no sheet is
+    supplied, a worksheet named Sources is preferred and the first sheet is used
+    as a compatibility fallback.
+    """
+    if not path.exists():
+        raise FileNotFoundError(f"Source locations file does not exist: {path}")
+
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        if sheet:
+            logging.warning("--sheet is ignored for CSV source files because CSV has no worksheets")
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    elif suffix in {".xlsx", ".xlsm"}:
+        excel = pd.ExcelFile(path, engine="openpyxl")
+        selected_sheet = sheet or ("Sources" if "Sources" in excel.sheet_names else excel.sheet_names[0])
+        frame = pd.read_excel(excel, sheet_name=selected_sheet, dtype=str, keep_default_na=False)
+        logging.info("Loaded source locations from worksheet %s", selected_sheet)
+    else:
+        raise ValueError("Source locations must be a .csv, .xlsx, or .xlsm file")
+
     frame.columns = [str(column).strip() for column in frame.columns]
-    folder = find_column(frame.columns, ["folder"], ["folder", "path", "unc"])
+    exact_unc = next((column for column in frame.columns if column.lower() == "unc_path"), None)
+    folder = exact_unc or find_column(frame.columns, ["unc", "path"], ["unc_path", "folder", "path", "unc"])
     team_1 = find_column(frame.columns, ["team", "1"], ["team 1", "team1"])
     team_2 = find_column(frame.columns, ["team", "2"], ["team 2", "team2"])
     gatekeeper_1 = find_column(frame.columns, ["gate", "keeper", "1"], ["primary", "gatekeeper 1"])
     gatekeeper_2 = find_column(frame.columns, ["gate", "keeper", "2"], ["secondary", "gatekeeper 2"])
     if not folder:
-        raise ValueError("Could not find a Folder, Path, or UNC column in Gatekeepers.xlsx")
+        raise ValueError("Could not find the required UNC_Path column in the source locations file")
     columns = list(frame.columns)
 
     def adjacent_name(column: Optional[str]) -> Optional[str]:
@@ -638,18 +726,24 @@ def load_sources(path: Path, sheet: Optional[str] = None) -> List[Source]:
     gatekeeper_2_name = adjacent_name(gatekeeper_2)
     sources: List[Source] = []
     seen: set[str] = set()
-    for _, row in frame.iterrows():
+    for row_number, row in frame.iterrows():
         unc_path = normalize(row.get(folder))
         if not unc_path:
             continue
-        source_id = hashlib.sha256(unc_path.lower().encode("utf-8", errors="replace")).hexdigest()[:16]
+        if unc_path.startswith("\\\\"):
+            normalized_path = unc_path.rstrip("\\/") + "\\"
+        else:
+            logging.warning("Source row %s is not a UNC path and will still be attempted: %s", row_number + 2, unc_path)
+            normalized_path = os.path.normpath(unc_path)
+        source_id = hashlib.sha256(normalized_path.lower().encode("utf-8", errors="replace")).hexdigest()[:16]
         if source_id in seen:
+            logging.warning("Duplicate source path skipped: %s", normalized_path)
             continue
         seen.add(source_id)
         sources.append(
             Source(
                 source_id=source_id,
-                unc_path=unc_path,
+                unc_path=normalized_path,
                 gatekeeper_1=normalize(row.get(gatekeeper_1)) if gatekeeper_1 else "",
                 gatekeeper_1_name=normalize(row.get(gatekeeper_1_name)) if gatekeeper_1_name else "",
                 gatekeeper_2=normalize(row.get(gatekeeper_2)) if gatekeeper_2 else "",
@@ -658,6 +752,8 @@ def load_sources(path: Path, sheet: Optional[str] = None) -> List[Source]:
                 team_2=normalize(row.get(team_2)) if team_2 else "",
             )
         )
+    if not sources:
+        raise ValueError("No usable source locations were found")
     return sources
 
 
@@ -1009,19 +1105,25 @@ def inspect_office(candidate: Candidate, stat_result: os.stat_result, started: f
 
 def process_candidate(candidate: Candidate) -> Tuple[FileResult, List[Tuple[str, int, str, str]]]:
     started = time.perf_counter()
+    category = "UnexpectedProcessingFailure"
+    error_text = "Unknown processing failure"
     try:
         stat_result = safe_stat(candidate.file_path)
         if candidate.category == "StandaloneImage":
             return inspect_standalone_image(candidate, stat_result, started)
         return inspect_office(candidate, stat_result, started)
-    except PermissionError as exc:
+    except PermissionError as caught:
         category = "AccessDenied"
-    except FileNotFoundError as exc:
+        error_text = f"{type(caught).__name__}: {caught}"
+    except FileNotFoundError as caught:
         category = "MissingFile"
-    except OSError as exc:
+        error_text = f"{type(caught).__name__}: {caught}"
+    except OSError as caught:
         category = "FileSystemError"
-    except Exception as exc:
+        error_text = f"{type(caught).__name__}: {caught}"
+    except Exception as caught:
         category = "UnexpectedProcessingFailure"
+        error_text = f"{type(caught).__name__}: {caught}"
     identifier = file_identifier(candidate.file_path)
     return FileResult(
         source_id=candidate.source.source_id,
@@ -1033,9 +1135,9 @@ def process_candidate(candidate: Candidate) -> Tuple[FileResult, List[Tuple[str,
         extension=candidate.extension,
         file_category=candidate.category,
         support_status="Unknown",
-        file_size_bytes=0,
-        file_size_mb=0,
-        modified_time="",
+        file_size_bytes=int(candidate.file_size_bytes or 0),
+        file_size_mb=round(int(candidate.file_size_bytes or 0) / 1024 / 1024, 4),
+        modified_time=candidate.modified_time,
         processing_status="Exception",
         transaction_confidence="None",
         measured_pages_or_images=0,
@@ -1053,10 +1155,41 @@ def process_candidate(candidate: Candidate) -> Tuple[FileResult, List[Tuple[str,
         image_frames=None,
         dimension_status="Unavailable",
         exception_category=category,
-        raw_exception=f"{type(exc).__name__}: {exc}",
+        raw_exception=error_text,
         processing_seconds=round(time.perf_counter() - started, 4),
-        notes="Candidate file could not be accessed",
+        notes="Candidate file could not be accessed or inspected",
     ), []
+
+
+def processor_process_main(worker_number: int, connection: Any) -> None:
+    """Long-lived isolated processor. The parent can terminate this process if SMB I/O hangs."""
+    try:
+        while True:
+            message = connection.recv()
+            if not message or message[0] == "stop":
+                return
+            _, task_id, attempt, candidate = message
+            try:
+                result, hash_items = process_candidate(candidate)
+                connection.send(("result", task_id, attempt, result, hash_items))
+            except BaseException as caught:
+                connection.send(
+                    (
+                        "error",
+                        task_id,
+                        attempt,
+                        type(caught).__name__,
+                        str(caught),
+                        traceback.format_exc(),
+                    )
+                )
+    except (EOFError, BrokenPipeError, OSError):
+        return
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
 
 
 def scan_sources(
@@ -1064,8 +1197,15 @@ def scan_sources(
     args: argparse.Namespace,
     counters: Counters,
     dedup_store: DedupStore,
-) -> Tuple[List[FileResult], List[ExceptionRecord], List[Dict[str, Any]], pd.DataFrame, float]:
-    candidate_queue: queue.Queue[Optional[Candidate]] = queue.Queue(maxsize=args.queue_size)
+) -> Tuple[List[FileResult], List[ExceptionRecord], List[Dict[str, Any]], pd.DataFrame, pd.DataFrame, float]:
+    """Enumerate in threads and inspect files in supervised child processes.
+
+    SMB calls can block inside the Windows kernel and a Python thread cannot be
+    safely cancelled. V1.2 therefore isolates every inspection in a long-lived
+    child process. A process exceeding the per-file timeout is terminated,
+    replaced, and its candidate is deferred for a bounded retry.
+    """
+    candidate_queue: queue.Queue[Candidate] = queue.Queue(maxsize=args.queue_size)
     source_queue: queue.Queue[Source] = queue.Queue()
     for source in sources:
         source_queue.put(source)
@@ -1076,11 +1216,24 @@ def scan_sources(
     results_lock = threading.Lock()
     seen_paths: set[str] = set()
     seen_lock = threading.Lock()
-    inflight_lock = threading.Lock()
-    inflight = 0
     stop_event = threading.Event()
     pipeline_rows: List[Dict[str, Any]] = []
     pipeline_start = time.perf_counter()
+    source_stats_lock = threading.Lock()
+    source_stats: Dict[str, Dict[str, Any]] = {
+        source.source_id: {
+            "SourceId": source.source_id,
+            "UNCPath": source.unc_path,
+            "EnumerationStatus": "Pending",
+            "EnumerationStarted": "",
+            "EnumerationCompleted": "",
+            "FilesEnumerated": 0,
+            "BytesEnumerated": 0,
+            "CandidatesDiscovered": 0,
+            "EnumerationErrors": 0,
+        }
+        for source in sources
+    }
 
     def canonical(path: str) -> str:
         return os.path.normcase(os.path.abspath(path))
@@ -1096,6 +1249,8 @@ def scan_sources(
                     "RawException": str(error),
                 }
             )
+        with source_stats_lock:
+            source_stats[source.source_id]["EnumerationErrors"] += 1
 
     def enumerate_worker() -> None:
         while True:
@@ -1105,9 +1260,14 @@ def scan_sources(
                 return
             with counters.lock:
                 counters.sources_active += 1
+            with source_stats_lock:
+                source_stats[source.source_id]["EnumerationStatus"] = "Enumerating"
+                source_stats[source.source_id]["EnumerationStarted"] = dt.datetime.now().isoformat(timespec="seconds")
             logging.info("Enumerating %s", source.unc_path)
+            source_found = True
             try:
                 if not os.path.exists(source.unc_path):
+                    source_found = False
                     with results_lock:
                         source_errors.append(
                             {
@@ -1118,6 +1278,8 @@ def scan_sources(
                                 "RawException": "Source path does not exist or is not accessible",
                             }
                         )
+                    with source_stats_lock:
+                        source_stats[source.source_id]["EnumerationErrors"] += 1
                     continue
                 for root, _directories, files in os.walk(
                     source.unc_path,
@@ -1130,8 +1292,11 @@ def scan_sources(
                         path = os.path.join(root, name)
                         extension = Path(name).suffix.lower()
                         category = classify_extension(extension)
+                        modified = ""
                         try:
-                            size = int(os.path.getsize(path))
+                            stat_result = safe_stat(path)
+                            size = int(stat_result.st_size)
+                            modified = modified_iso(stat_result)
                         except OSError:
                             size = 0
                         is_candidate = category in {"DocumentedOffice", "OOXMLVariant", "StandaloneImage"}
@@ -1143,6 +1308,12 @@ def scan_sources(
                                 continue
                             seen_paths.add(normalized)
                         counters.record_file(extension, size, category, is_candidate)
+                        with source_stats_lock:
+                            stats = source_stats[source.source_id]
+                            stats["FilesEnumerated"] += 1
+                            stats["BytesEnumerated"] += max(size, 0)
+                            if is_candidate:
+                                stats["CandidatesDiscovered"] += 1
                         if not is_candidate:
                             continue
                         try:
@@ -1156,22 +1327,32 @@ def scan_sources(
                                 relative_path=relative,
                                 extension=extension,
                                 category=category,
+                                file_size_bytes=size,
+                                modified_time=modified,
                             )
                         )
             finally:
                 with counters.lock:
                     counters.sources_active -= 1
                     counters.sources_completed += 1
+                with source_stats_lock:
+                    stats = source_stats[source.source_id]
+                    stats["EnumerationCompleted"] = dt.datetime.now().isoformat(timespec="seconds")
+                    if not source_found:
+                        stats["EnumerationStatus"] = "SourceNotFound"
+                    elif stats["EnumerationErrors"]:
+                        stats["EnumerationStatus"] = "CompletedWithErrors"
+                    else:
+                        stats["EnumerationStatus"] = "Completed"
                 source_queue.task_done()
 
-    def make_processor_exception_result(candidate: Candidate, exc: BaseException, started: float) -> FileResult:
-        try:
-            stat_result = safe_stat(candidate.file_path)
-            size = int(stat_result.st_size)
-            modified = modified_iso(stat_result)
-        except Exception:
-            size = 0
-            modified = ""
+    def make_failure_result(
+        candidate: Candidate,
+        category: str,
+        raw_exception: str,
+        processing_seconds: float,
+        notes: str,
+    ) -> FileResult:
         return FileResult(
             source_id=candidate.source.source_id,
             unc_path=candidate.source.unc_path,
@@ -1182,9 +1363,9 @@ def scan_sources(
             extension=candidate.extension,
             file_category=candidate.category,
             support_status="Unknown",
-            file_size_bytes=size,
-            file_size_mb=round(size / 1024 / 1024, 4),
-            modified_time=modified,
+            file_size_bytes=int(candidate.file_size_bytes or 0),
+            file_size_mb=round(int(candidate.file_size_bytes or 0) / 1024 / 1024, 4),
+            modified_time=candidate.modified_time,
             processing_status="Exception",
             transaction_confidence="None",
             measured_pages_or_images=0,
@@ -1201,10 +1382,10 @@ def scan_sources(
             height_pixels=None,
             image_frames=None,
             dimension_status="Unavailable",
-            exception_category="ProcessorUnhandledFailure",
-            raw_exception=f"{type(exc).__name__}: {exc}",
-            processing_seconds=round(time.perf_counter() - started, 4),
-            notes="An unexpected processor-stage failure was captured; the worker continued with the next file",
+            exception_category=category,
+            raw_exception=raw_exception,
+            processing_seconds=round(processing_seconds, 4),
+            notes=notes,
         )
 
     def append_result(result: FileResult) -> None:
@@ -1225,139 +1406,382 @@ def scan_sources(
                     )
                 )
 
-    def processor_worker(worker_number: int, restarted: bool = False) -> None:
-        nonlocal inflight
-        counters.processor_started(restarted=restarted)
-        thread_failed = False
-        try:
-            while True:
-                candidate = candidate_queue.get()
-                if candidate is None:
-                    candidate_queue.task_done()
-                    return
-                started = time.perf_counter()
-                with inflight_lock:
-                    inflight += 1
-                    current_inflight = inflight
-                counters.set_queue(candidate_queue.qsize(), candidate_queue.maxsize, current_inflight)
-                try:
-                    result, hash_items = process_candidate(candidate)
-                    if hash_items:
-                        dedup_ok, dedup_error = dedup_store.add_document(
-                            hash_items,
-                            documented=result.file_category == "DocumentedOffice",
+    def persist_result(result: FileResult, hash_items: Sequence[Tuple[str, int, str, str]]) -> None:
+        if hash_items:
+            dedup_ok, dedup_error = dedup_store.add_document(
+                hash_items,
+                documented=result.file_category == "DocumentedOffice",
+                source_id=result.source_id,
+                file_identifier=result.file_identifier,
+            )
+            if not dedup_ok:
+                store_failures = int(dedup_store.status().get("write_failures", 0))
+                recorded_failures = int(counters.snapshot().get("dedup_write_failures", 0))
+                if store_failures > recorded_failures:
+                    counters.record_dedup_write_failure()
+                result.notes = f"{result.notes}; corpus deduplication write unavailable: {dedup_error}".strip("; ")
+                with results_lock:
+                    exceptions.append(
+                        ExceptionRecord(
                             source_id=result.source_id,
+                            unc_path=result.unc_path,
                             file_identifier=result.file_identifier,
+                            file_path=result.file_path,
+                            file_name=result.file_name,
+                            extension=result.extension,
+                            exception_category="DedupStoreWriteFailure",
+                            exception_type="DedupStoreWriteFailure",
+                            raw_exception=dedup_error,
                         )
-                        if not dedup_ok:
-                            store_failures = int(dedup_store.status().get("write_failures", 0))
-                            recorded_failures = int(counters.snapshot().get("dedup_write_failures", 0))
-                            if store_failures > recorded_failures:
-                                counters.record_dedup_write_failure()
-                                result.notes = (
-                                    f"{result.notes}; corpus deduplication write unavailable: {dedup_error}"
-                                ).strip("; ")
-                                with results_lock:
-                                    exceptions.append(
-                                        ExceptionRecord(
-                                            source_id=result.source_id,
-                                            unc_path=result.unc_path,
-                                            file_identifier=result.file_identifier,
-                                            file_path=result.file_path,
-                                            file_name=result.file_name,
-                                            extension=result.extension,
-                                            exception_category="DedupStoreWriteFailure",
-                                            exception_type="DedupStoreWriteFailure",
-                                            raw_exception=dedup_error,
-                                        )
-                                    )
-                                logging.error(
-                                    "Embedded-image deduplication write failed for %s; continuing with per-document counts: %s",
-                                    candidate.file_path,
-                                    dedup_error,
-                                )
-                    append_result(result)
-                except BaseException as exc:
-                    counters.record_processor_item_failure()
-                    logging.exception(
-                        "Processor %s encountered an unhandled error for %s; recording an exception and continuing",
-                        worker_number,
-                        candidate.file_path,
                     )
-                    append_result(make_processor_exception_result(candidate, exc, started))
-                finally:
-                    counters.record_processed()
-                    with inflight_lock:
-                        inflight -= 1
-                        current_inflight = inflight
-                    counters.set_queue(candidate_queue.qsize(), candidate_queue.maxsize, current_inflight)
-                    candidate_queue.task_done()
-        except BaseException:
-            thread_failed = True
-            logging.exception("Processor thread %s terminated unexpectedly", worker_number)
-        finally:
-            counters.processor_stopped(failed=thread_failed)
+                logging.error(
+                    "Embedded-image deduplication write failed for file_id=%s; continuing with per-document counts: %s",
+                    result.file_identifier,
+                    dedup_error,
+                )
+        append_result(result)
+        counters.record_processed()
 
-    enumerators = [threading.Thread(target=enumerate_worker, name=f"Enum-{i+1}", daemon=True) for i in range(min(args.max_enumerators, max(len(sources), 1)))]
-    processors: List[threading.Thread] = []
-    processor_sequence = 0
-
-    def start_processor(restarted: bool = False) -> None:
-        nonlocal processor_sequence
-        processor_sequence += 1
-        thread = threading.Thread(
-            target=processor_worker,
-            args=(processor_sequence, restarted),
-            name=f"Proc-{processor_sequence}",
-            daemon=True,
-        )
-        processors.append(thread)
-        thread.start()
-
-    for _ in range(args.max_processors):
-        start_processor(restarted=False)
+    enumerators = [
+        threading.Thread(target=enumerate_worker, name=f"Enum-{i+1}", daemon=True)
+        for i in range(min(args.max_enumerators, max(len(sources), 1)))
+    ]
     for thread in enumerators:
         thread.start()
 
+    ctx = mp.get_context("spawn")
+    workers: Dict[int, Dict[str, Any]] = {}
+    worker_sequence = 0
+    restart_count = 0
+    retry_heap: List[Tuple[float, int, Candidate, int, str]] = []
+    retry_sequence = 0
+    task_sequence = 0
+    timeout_events: collections.deque[float] = collections.deque()
+    circuit_open_until = 0.0
+
+    def start_worker(restarted: bool = False) -> bool:
+        nonlocal worker_sequence, restart_count
+        if restarted:
+            if restart_count >= args.max_processor_restarts:
+                return False
+            restart_count += 1
+            with counters.lock:
+                counters.processor_restarts += 1
+        worker_sequence += 1
+        parent_conn, child_conn = ctx.Pipe(duplex=True)
+        process = ctx.Process(
+            target=processor_process_main,
+            args=(worker_sequence, child_conn),
+            name=f"Proc-{worker_sequence}",
+            daemon=True,
+        )
+        process.start()
+        child_conn.close()
+        workers[worker_sequence] = {
+            "process": process,
+            "connection": parent_conn,
+            "task": None,
+        }
+        return True
+
+    def close_worker(worker_id: int, terminate: bool) -> Optional[Dict[str, Any]]:
+        slot = workers.pop(worker_id, None)
+        if not slot:
+            return None
+        process = slot["process"]
+        connection = slot["connection"]
+        try:
+            if terminate and process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+        except Exception:
+            pass
+        try:
+            connection.close()
+        except Exception:
+            pass
+        return slot
+
+    def defer_candidate(candidate: Candidate, attempt: int, ready_time: float, reason: str) -> None:
+        nonlocal retry_sequence
+        retry_sequence += 1
+        heapq.heappush(retry_heap, (ready_time, retry_sequence, candidate, attempt, reason))
+
+    def handle_attempt_failure(
+        candidate: Candidate,
+        attempt: int,
+        category: str,
+        message: str,
+        elapsed: float,
+        retryable: bool,
+    ) -> None:
+        if retryable and attempt <= args.max_file_retries:
+            counters.record_processing_retry()
+            defer_candidate(candidate, attempt + 1, time.perf_counter() + args.retry_delay_seconds, category)
+            logging.warning(
+                "%s for file_id=%s source_id=%s extension=%s after %.1f seconds; deferred retry %s/%s",
+                category,
+                file_identifier(candidate.file_path),
+                candidate.source.source_id,
+                candidate.extension,
+                elapsed,
+                attempt,
+                args.max_file_retries,
+            )
+            return
+        result = make_failure_result(
+            candidate,
+            category,
+            message,
+            elapsed,
+            "File inspection did not complete within the bounded SMB/read policy; cost estimation will use the exception cohort",
+        )
+        append_result(result)
+        counters.record_processed()
+
+    for _ in range(args.max_processors):
+        start_worker(restarted=False)
+
     last_log = 0.0
     last_stall_warning = 0.0
-    while any(thread.is_alive() for thread in enumerators) or candidate_queue.unfinished_tasks > 0:
-        depth = candidate_queue.qsize()
-        alive_processors = sum(1 for thread in processors if thread.is_alive())
-        restart_count = counters.snapshot()["processor_restarts"]
-        if candidate_queue.unfinished_tasks > 0 and alive_processors < args.max_processors:
-            missing = args.max_processors - alive_processors
-            available_restarts = max(args.max_processor_restarts - int(restart_count), 0)
-            for _ in range(min(missing, available_restarts)):
-                logging.warning("Replacing an exited processor thread; alive=%s configured=%s", alive_processors, args.max_processors)
-                start_processor(restarted=True)
-                alive_processors += 1
-        if candidate_queue.unfinished_tasks > 0 and alive_processors == 0 and int(restart_count) >= args.max_processor_restarts:
-            raise RuntimeError("All processor threads exited and the configured processor restart limit was reached")
-        with inflight_lock:
-            current_inflight = inflight
-        counters.set_queue(depth, candidate_queue.maxsize, current_inflight)
+
+    while True:
         now = time.perf_counter()
-        elapsed = now - pipeline_start
+
+        # Receive completed work before considering timeouts, avoiding a race with a result already waiting in the pipe.
+        for worker_id in list(workers):
+            slot = workers.get(worker_id)
+            if not slot:
+                continue
+            connection = slot["connection"]
+            try:
+                while connection.poll():
+                    message = connection.recv()
+                    task = slot.get("task")
+                    if not task:
+                        logging.error("Worker %s returned a result without an assigned task", worker_id)
+                        continue
+                    kind = message[0]
+                    task_id = message[1]
+                    if task_id != task["task_id"]:
+                        logging.error("Worker %s returned mismatched task %s (expected %s)", worker_id, task_id, task["task_id"])
+                        continue
+                    slot["task"] = None
+                    if kind == "result":
+                        _kind, _task_id, _attempt, result, hash_items = message
+                        try:
+                            persist_result(result, hash_items)
+                        except BaseException as caught:
+                            counters.record_processor_item_failure()
+                            logging.exception(
+                                "Parent result-persistence stage failed for file_id=%s; recording an exception and continuing",
+                                file_identifier(task["candidate"].file_path),
+                            )
+                            append_result(
+                                make_failure_result(
+                                    task["candidate"],
+                                    "ResultPersistenceFailure",
+                                    f"{type(caught).__name__}: {caught}",
+                                    now - task["started"],
+                                    "The file was inspected, but its result could not be persisted; the exception cohort will estimate cost",
+                                )
+                            )
+                            counters.record_processed()
+                    else:
+                        _kind, _task_id, _attempt, error_type, error_text, error_traceback = message
+                        counters.record_processor_item_failure()
+                        logging.error(
+                            "Processor %s failed file_id=%s: %s: %s\n%s",
+                            worker_id,
+                            file_identifier(task["candidate"].file_path),
+                            error_type,
+                            error_text,
+                            error_traceback,
+                        )
+                        handle_attempt_failure(
+                            task["candidate"],
+                            task["attempt"],
+                            "ProcessorUnhandledFailure",
+                            f"{error_type}: {error_text}",
+                            now - task["started"],
+                            retryable=True,
+                        )
+            except (EOFError, BrokenPipeError, OSError):
+                pass
+
+        # Detect dead workers and recover their assigned candidates.
+        for worker_id in list(workers):
+            slot = workers.get(worker_id)
+            if slot and not slot["process"].is_alive():
+                task = slot.get("task")
+                close_worker(worker_id, terminate=False)
+                with counters.lock:
+                    counters.processor_thread_failures += 1
+                if task:
+                    handle_attempt_failure(
+                        task["candidate"],
+                        task["attempt"],
+                        "ProcessorProcessExit",
+                        f"Processor process exited with code {slot['process'].exitcode}",
+                        now - task["started"],
+                        retryable=True,
+                    )
+                if circuit_open_until <= now:
+                    start_worker(restarted=True)
+
+        # Terminate individual processes that are blocked beyond the hard file timeout.
+        timed_out_ids: List[int] = []
+        for worker_id, slot in list(workers.items()):
+            task = slot.get("task")
+            if task and now - task["started"] >= args.file_timeout_seconds:
+                timed_out_ids.append(worker_id)
+        for worker_id in timed_out_ids:
+            slot = workers.get(worker_id)
+            if not slot:
+                continue
+            task = slot["task"]
+            elapsed = now - task["started"]
+            close_worker(worker_id, terminate=True)
+            counters.record_processing_timeout()
+            timeout_events.append(now)
+            handle_attempt_failure(
+                task["candidate"],
+                task["attempt"],
+                "SMBReadTimeout",
+                f"File inspection exceeded the configured {args.file_timeout_seconds:.0f}-second timeout",
+                elapsed,
+                retryable=True,
+            )
+            if circuit_open_until <= now:
+                start_worker(restarted=True)
+
+        while timeout_events and now - timeout_events[0] > args.circuit_breaker_window_seconds:
+            timeout_events.popleft()
+        trip_threshold = args.circuit_breaker_timeouts or max(2, math.ceil(args.max_processors / 2))
+        if len(timeout_events) >= trip_threshold and circuit_open_until <= now:
+            circuit_open_until = now + args.circuit_breaker_cooldown_seconds
+            counters.record_circuit_breaker_trip()
+            logging.error(
+                "SMB circuit breaker opened after %s processor timeouts within %.0f seconds. Pausing all processing for %.0f seconds and recycling workers.",
+                len(timeout_events),
+                args.circuit_breaker_window_seconds,
+                args.circuit_breaker_cooldown_seconds,
+            )
+            for worker_id in list(workers):
+                slot = workers.get(worker_id)
+                if not slot:
+                    continue
+                task = slot.get("task")
+                close_worker(worker_id, terminate=True)
+                if task:
+                    defer_candidate(task["candidate"], task["attempt"], circuit_open_until, "CircuitBreakerRecycle")
+            timeout_events.clear()
+
+        if circuit_open_until and now >= circuit_open_until and not workers:
+            logging.warning("SMB circuit breaker cooldown ended; restarting %s processor processes", args.max_processors)
+            circuit_open_until = 0.0
+            for _ in range(args.max_processors):
+                if not start_worker(restarted=True):
+                    break
+
+        # Dispatch ready retries first, then newly enumerated candidates.
+        if circuit_open_until <= now:
+            for worker_id, slot in list(workers.items()):
+                if slot.get("task") is not None or not slot["process"].is_alive():
+                    continue
+                candidate: Optional[Candidate] = None
+                attempt = 1
+                reason = "Initial"
+                if retry_heap and retry_heap[0][0] <= now:
+                    _ready, _seq, candidate, attempt, reason = heapq.heappop(retry_heap)
+                else:
+                    try:
+                        candidate = candidate_queue.get_nowait()
+                    except queue.Empty:
+                        candidate = None
+                if candidate is None:
+                    continue
+                task_sequence += 1
+                slot["task"] = {
+                    "task_id": task_sequence,
+                    "candidate": candidate,
+                    "attempt": attempt,
+                    "started": now,
+                    "reason": reason,
+                }
+                try:
+                    slot["connection"].send(("task", task_sequence, attempt, candidate))
+                except (BrokenPipeError, EOFError, OSError) as caught:
+                    slot["task"] = None
+                    close_worker(worker_id, terminate=True)
+                    handle_attempt_failure(
+                        candidate,
+                        attempt,
+                        "ProcessorDispatchFailure",
+                        f"{type(caught).__name__}: {caught}",
+                        0.0,
+                        retryable=True,
+                    )
+                    start_worker(restarted=True)
+
+        alive_enumerators = any(thread.is_alive() for thread in enumerators)
+        snap = counters.snapshot()
+        outstanding = max(int(snap["candidates_discovered"]) - int(snap["candidates_processed"]), 0)
+        inflight_slots = [slot for slot in workers.values() if slot.get("task")]
+        oldest_task = max(inflight_slots, key=lambda slot: now - slot["task"]["started"], default=None)
+        oldest_seconds = now - oldest_task["task"]["started"] if oldest_task else 0.0
+        oldest_candidate = oldest_task["task"]["candidate"] if oldest_task else None
+        queue_depth = candidate_queue.qsize()
+        counters.set_processor_runtime(
+            alive=sum(1 for slot in workers.values() if slot["process"].is_alive()),
+            inflight=len(inflight_slots),
+            queue_depth=queue_depth,
+            queue_capacity=candidate_queue.maxsize,
+            deferred_retries=len(retry_heap),
+            outstanding=outstanding,
+            oldest_seconds=oldest_seconds,
+            oldest_identifier=file_identifier(oldest_candidate.file_path) if oldest_candidate else "",
+            oldest_source_id=oldest_candidate.source.source_id if oldest_candidate else "",
+            oldest_extension=oldest_candidate.extension if oldest_candidate else "",
+        )
+        snap = counters.snapshot()
+
         if now - last_log >= args.log_sample_seconds:
             snap = counters.snapshot()
+            elapsed = now - pipeline_start
+            last_processed = snap.get("last_processed_time")
+            seconds_since_last = round(now - last_processed, 1) if last_processed else round(elapsed, 1)
             row = {
                 "Timestamp": dt.datetime.now().isoformat(timespec="seconds"),
                 "SecondsSinceStart": round(elapsed, 2),
-                "QueueDepth": depth,
+                "QueueDepth": queue_depth,
                 "QueueCapacity": candidate_queue.maxsize,
-                "QueueUtilizationPct": round(depth / candidate_queue.maxsize * 100, 2) if candidate_queue.maxsize else 0,
+                "QueueUtilizationPct": round(queue_depth / candidate_queue.maxsize * 100, 2) if candidate_queue.maxsize else 0,
                 "QueueDepthPeak": snap["queue_peak"],
+                "DeferredRetries": len(retry_heap),
+                "OutstandingCandidates": outstanding,
                 "EnumeratorsConfigured": len(enumerators),
                 "EnumeratorsActive": snap["sources_active"],
                 "ProcessorsConfigured": args.max_processors,
                 "ProcessorsAlive": snap["processor_threads_alive"],
+                "ProcessorsInFlight": snap["processing_inflight"],
                 "ProcessorUnhandledItemFailures": snap["processor_unhandled_item_failures"],
-                "ProcessorThreadFailures": snap["processor_thread_failures"],
+                "ProcessorProcessFailures": snap["processor_thread_failures"],
                 "ProcessorRestarts": snap["processor_restarts"],
+                "ProcessingTimeouts": snap["processing_timeouts"],
+                "ProcessingRetries": snap["processing_retries"],
+                "CircuitBreakerTrips": snap["circuit_breaker_trips"],
                 "DedupWriteFailures": snap["dedup_write_failures"],
-                "SecondsSinceLastProcessed": round(now - snap["last_processed_time"], 1) if snap.get("last_processed_time") else "",
-                "ProcessorsInFlight": current_inflight,
+                "SecondsSinceLastProcessed": seconds_since_last,
+                "OldestInFlightSeconds": round(oldest_seconds, 1),
+                "OldestInFlightFileIdentifier": snap["oldest_inflight_file_identifier"],
+                "OldestInFlightSourceId": snap["oldest_inflight_source_id"],
+                "OldestInFlightExtension": snap["oldest_inflight_extension"],
+                "CircuitBreakerOpen": bool(circuit_open_until > now),
+                "CircuitBreakerSecondsRemaining": round(max(circuit_open_until - now, 0), 1),
                 "SourcesCompleted": snap["sources_completed"],
                 "SourcesTotal": len(sources),
                 "FilesEnumerated": snap["total_files"],
@@ -1366,46 +1790,71 @@ def scan_sources(
             }
             pipeline_rows.append(row)
             logging.info(
-                "Pipeline sample queue=%s/%s (%.1f%%) enumerators_active=%s processors_alive=%s processors_inflight=%s sources=%s/%s files=%s candidates=%s processed=%s restarts=%s worker_errors=%s dedup_errors=%s last_progress_s=%s",
-                depth,
+                "Pipeline sample queue=%s/%s deferred=%s outstanding=%s enumerators_active=%s processors_alive=%s processors_inflight=%s oldest_inflight_s=%.1f sources=%s/%s files=%s candidates=%s processed=%s timeouts=%s retries=%s circuit_trips=%s last_progress_s=%s",
+                queue_depth,
                 candidate_queue.maxsize,
-                row["QueueUtilizationPct"],
+                len(retry_heap),
+                outstanding,
                 snap["sources_active"],
                 snap["processor_threads_alive"],
-                current_inflight,
+                snap["processing_inflight"],
+                oldest_seconds,
                 snap["sources_completed"],
                 len(sources),
                 snap["total_files"],
                 snap["candidates_discovered"],
                 snap["candidates_processed"],
-                snap["processor_restarts"],
-                snap["processor_unhandled_item_failures"] + snap["processor_thread_failures"],
-                snap["dedup_write_failures"],
-                row["SecondsSinceLastProcessed"],
+                snap["processing_timeouts"],
+                snap["processing_retries"],
+                snap["circuit_breaker_trips"],
+                seconds_since_last,
             )
             last_log = now
-        snap = counters.snapshot()
+
         last_processed = snap.get("last_processed_time")
-        stalled_for = now - last_processed if last_processed else elapsed
-        if depth > 0 and stalled_for >= args.stall_warning_seconds and now - last_stall_warning >= args.stall_warning_seconds:
+        stalled_for = now - last_processed if last_processed else now - pipeline_start
+        if outstanding > 0 and stalled_for >= args.stall_warning_seconds and now - last_stall_warning >= args.stall_warning_seconds:
             logging.warning(
-                "No candidate has completed for %.1f seconds while queue depth is %s; processors_alive=%s processors_inflight=%s",
+                "No candidate has completed for %.1f seconds with %s outstanding; queue=%s deferred=%s processors_alive=%s processors_inflight=%s oldest_file_id=%s oldest_source_id=%s oldest_extension=%s oldest_inflight_s=%.1f circuit_open=%s",
                 stalled_for,
-                depth,
+                outstanding,
+                queue_depth,
+                len(retry_heap),
                 snap["processor_threads_alive"],
-                current_inflight,
+                snap["processing_inflight"],
+                snap["oldest_inflight_file_identifier"],
+                snap["oldest_inflight_source_id"],
+                snap["oldest_inflight_extension"],
+                oldest_seconds,
+                circuit_open_until > now,
             )
             last_stall_warning = now
-        time.sleep(0.2)
+
+        if not alive_enumerators and outstanding == 0:
+            break
+        if outstanding > 0 and not workers and circuit_open_until <= now:
+            if restart_count >= args.max_processor_restarts:
+                raise RuntimeError("No processor processes remain and the configured restart limit has been reached")
+            for _ in range(args.max_processors):
+                if not start_worker(restarted=True):
+                    break
+        time.sleep(0.1)
 
     for thread in enumerators:
         thread.join()
-    live_processors = [thread for thread in processors if thread.is_alive()]
-    for _ in live_processors:
-        candidate_queue.put(None)
-    candidate_queue.join()
-    for thread in processors:
-        thread.join(timeout=10)
+    for worker_id, slot in list(workers.items()):
+        try:
+            if slot["process"].is_alive():
+                slot["connection"].send(("stop",))
+        except Exception:
+            pass
+    for worker_id in list(workers):
+        close_worker(worker_id, terminate=False)
+    counters.set_processor_runtime(
+        alive=0, inflight=0, queue_depth=0, queue_capacity=candidate_queue.maxsize,
+        deferred_retries=0, outstanding=0,
+    )
+
     snap = counters.snapshot()
     pipeline_rows.append(
         {
@@ -1415,16 +1864,27 @@ def scan_sources(
             "QueueCapacity": candidate_queue.maxsize,
             "QueueUtilizationPct": 0,
             "QueueDepthPeak": snap["queue_peak"],
+            "DeferredRetries": 0,
+            "OutstandingCandidates": 0,
             "EnumeratorsConfigured": len(enumerators),
             "EnumeratorsActive": 0,
             "ProcessorsConfigured": args.max_processors,
-            "ProcessorsAlive": snap["processor_threads_alive"],
+            "ProcessorsAlive": 0,
+            "ProcessorsInFlight": 0,
             "ProcessorUnhandledItemFailures": snap["processor_unhandled_item_failures"],
-            "ProcessorThreadFailures": snap["processor_thread_failures"],
+            "ProcessorProcessFailures": snap["processor_thread_failures"],
             "ProcessorRestarts": snap["processor_restarts"],
+            "ProcessingTimeouts": snap["processing_timeouts"],
+            "ProcessingRetries": snap["processing_retries"],
+            "CircuitBreakerTrips": snap["circuit_breaker_trips"],
             "DedupWriteFailures": snap["dedup_write_failures"],
             "SecondsSinceLastProcessed": round(time.perf_counter() - snap["last_processed_time"], 1) if snap.get("last_processed_time") else "",
-            "ProcessorsInFlight": 0,
+            "OldestInFlightSeconds": 0,
+            "OldestInFlightFileIdentifier": "",
+            "OldestInFlightSourceId": "",
+            "OldestInFlightExtension": "",
+            "CircuitBreakerOpen": False,
+            "CircuitBreakerSecondsRemaining": 0,
             "SourcesCompleted": snap["sources_completed"],
             "SourcesTotal": len(sources),
             "FilesEnumerated": snap["total_files"],
@@ -1432,7 +1892,13 @@ def scan_sources(
             "CandidateFilesProcessed": snap["candidates_processed"],
         }
     )
-    return results, exceptions, source_errors, pd.DataFrame(pipeline_rows), pipeline_start
+    coverage_rows = []
+    with source_stats_lock:
+        for source in sources:
+            row = dict(source_stats[source.source_id])
+            row["SizeGB"] = round(row.pop("BytesEnumerated", 0) / 1024 / 1024 / 1024, 4)
+            coverage_rows.append(row)
+    return results, exceptions, source_errors, pd.DataFrame(pipeline_rows), pd.DataFrame(coverage_rows), pipeline_start
 
 
 def size_band(size_bytes: int) -> str:
@@ -1456,7 +1922,7 @@ def apply_tiff_estimates(detail: pd.DataFrame) -> pd.DataFrame:
     ]
     targets = output[
         (output["extension"].isin([".tif", ".tiff"]))
-        & (output["processing_status"] == "NeedsTIFFPageEstimate")
+        & (output["processing_status"].isin(["NeedsTIFFPageEstimate", "Exception"]))
     ]
     if targets.empty:
         return output
@@ -1498,6 +1964,34 @@ def apply_tiff_estimates(detail: pd.DataFrame) -> pd.DataFrame:
         output.at[index, "transaction_confidence"] = confidence
         output.at[index, "processing_status"] = "EstimatedTIFFPages"
         output.at[index, "notes"] = f"{method}; sample size={sample_size}; planning pages={planning}; conservative pages={upper}"
+    return output
+
+
+def apply_non_tiff_image_exception_estimates(detail: pd.DataFrame) -> pd.DataFrame:
+    """Assign one transaction to supported standalone non-TIFF images that timed out or failed.
+
+    This preserves the original exception while avoiding a zero-cost bias. TIFF
+    remains separate because its transaction count depends on page/frame count.
+    """
+    if detail.empty:
+        return detail
+    output = detail.copy()
+    targets = output[
+        (output["file_category"] == "StandaloneImage")
+        & (~output["extension"].isin([".tif", ".tiff"]))
+        & (output["processing_status"] == "Exception")
+        & (output["file_size_bytes"].fillna(0).astype(int) < MAX_IMAGE_BYTES)
+    ]
+    for index, row in targets.iterrows():
+        output.at[index, "planning_transactions"] = 1
+        output.at[index, "gross_candidate_transactions"] = 1
+        output.at[index, "assumed_eligible_items"] = 1
+        output.at[index, "processing_status"] = "EstimatedImageByExtension"
+        output.at[index, "transaction_confidence"] = "Medium"
+        output.at[index, "notes"] = (
+            "Supported standalone image extension; one transaction estimated because the file could not be inspected; "
+            f"original exception retained: {row.get('exception_category', '')}"
+        )
     return output
 
 
@@ -1835,6 +2329,7 @@ def runtime_statistics(
     start: dt.datetime,
     end: dt.datetime,
     sources: Sequence[Source],
+    args: argparse.Namespace,
     detail: pd.DataFrame,
     counters: Counters,
     log_path: Path,
@@ -1855,7 +2350,20 @@ def runtime_statistics(
         ("MachineName", socket.gethostname()),
         ("RunAsUser", getpass.getuser()),
         ("OperatingSystem", platform.platform()),
+        ("SourceLocationsFile", str(args.source_locations)),
+        ("SourceWorksheet", args.sheet or ""),
         ("SourceUNCPathCount", len(sources)),
+        ("MaxEnumerators", args.max_enumerators),
+        ("MaxProcessors", args.max_processors),
+        ("QueueSize", args.queue_size),
+        ("StallWarningSeconds", args.stall_warning_seconds),
+        ("FileTimeoutSeconds", args.file_timeout_seconds),
+        ("MaxFileRetries", args.max_file_retries),
+        ("RetryDelaySeconds", args.retry_delay_seconds),
+        ("CircuitBreakerTimeouts", args.circuit_breaker_timeouts or max(2, math.ceil(args.max_processors / 2))),
+        ("CircuitBreakerWindowSeconds", args.circuit_breaker_window_seconds),
+        ("CircuitBreakerCooldownSeconds", args.circuit_breaker_cooldown_seconds),
+        ("MaxProcessorRestarts", args.max_processor_restarts),
         ("AllFilesEnumerated", snap["total_files"]),
         ("AllFilesSizeGB", round(snap["total_bytes"] / 1024 / 1024 / 1024, 4)),
         ("CandidateFilesDiscovered", snap["candidates_discovered"]),
@@ -1866,10 +2374,13 @@ def runtime_statistics(
         ("FilesWithExceptionsOrEstimates", int((detail["exception_category"].fillna("").astype(str).str.len() > 0).sum()) if not detail.empty else 0),
         ("QueueDepthPeak", snap["queue_peak"]),
         ("OverlappingSourceDuplicateFilesSkipped", snap.get("overlapping_source_duplicates", 0)),
-        ("ProcessorThreadsAliveAtCompletion", snap.get("processor_threads_alive", 0)),
+        ("ProcessorProcessesAliveAtCompletion", snap.get("processor_threads_alive", 0)),
         ("ProcessorUnhandledItemFailures", snap.get("processor_unhandled_item_failures", 0)),
         ("ProcessorThreadFailures", snap.get("processor_thread_failures", 0)),
         ("ProcessorRestarts", snap.get("processor_restarts", 0)),
+        ("ProcessingTimeouts", snap.get("processing_timeouts", 0)),
+        ("ProcessingRetries", snap.get("processing_retries", 0)),
+        ("CircuitBreakerTrips", snap.get("circuit_breaker_trips", 0)),
         ("DedupWriteFailures", snap.get("dedup_write_failures", 0)),
         ("OCRTransactionCostUSD", cost),
         ("PDFWorkbookImported", str(pdf_workbook) if pdf_workbook else ""),
@@ -1923,8 +2434,8 @@ def hide_document_names(frame: pd.DataFrame) -> pd.DataFrame:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Estimate SharePoint/Purview OCR transactions for Office embedded images and standalone images.")
-    parser.add_argument("--gatekeepers", default="Gatekeepers.xlsx")
-    parser.add_argument("--sheet")
+    parser.add_argument("--source-locations", "--gatekeepers", dest="source_locations", default="Source_Locations.csv", help="CSV with UNC_Path header, or compatible Excel workbook")
+    parser.add_argument("--sheet", help="Excel worksheet name; ignored for CSV files")
     parser.add_argument("--output")
     parser.add_argument("--log-dir", default="Logs")
     parser.add_argument("--pdf-workbook", help="Optional PDF Readiness Scanner workbook to import for combined migration totals")
@@ -1933,8 +2444,14 @@ def main() -> int:
     parser.add_argument("--queue-size", type=int, default=20000)
     parser.add_argument("--log-sample-seconds", type=float, default=30)
     parser.add_argument("--resource-sample-seconds", type=float, default=30)
-    parser.add_argument("--stall-warning-seconds", type=float, default=300, help="Warn when queued work makes no completion progress for this many seconds")
-    parser.add_argument("--max-processor-restarts", type=int, default=100, help="Maximum automatic replacements for unexpectedly exited processor threads")
+    parser.add_argument("--stall-warning-seconds", type=float, default=300, help="Warn whenever outstanding work makes no completion progress for this many seconds")
+    parser.add_argument("--file-timeout-seconds", type=float, default=900, help="Hard timeout for one file inspection before its isolated process is terminated")
+    parser.add_argument("--max-file-retries", type=int, default=1, help="Deferred retries after a timeout or processor failure")
+    parser.add_argument("--retry-delay-seconds", type=float, default=300, help="Delay before retrying a timed-out file")
+    parser.add_argument("--circuit-breaker-timeouts", type=int, default=0, help="Timeouts within the circuit window that pause all processing; 0 means half the processors")
+    parser.add_argument("--circuit-breaker-window-seconds", type=float, default=120)
+    parser.add_argument("--circuit-breaker-cooldown-seconds", type=float, default=300)
+    parser.add_argument("--max-processor-restarts", type=int, default=500, help="Maximum supervised child-process replacements")
     parser.add_argument("--ocr-transaction-cost", type=float, default=DEFAULT_OCR_TRANSACTION_COST)
     parser.add_argument("--included-monthly-capacity", type=int, default=0, help="Optional OCR transactions per month available at no charge; default 0 avoids assuming tenant capacity is unused")
     parser.add_argument("--migration-months", type=int, default=1, help="Number of months over which supplied included capacity can be applied")
@@ -1946,8 +2463,12 @@ def main() -> int:
         parser.error("--max-processors and --max-enumerators must be at least 1")
     if args.queue_size < 1:
         parser.error("--queue-size must be at least 1")
-    if args.max_processor_restarts < 0:
-        parser.error("--max-processor-restarts cannot be negative")
+    if args.max_processor_restarts < 0 or args.max_file_retries < 0 or args.circuit_breaker_timeouts < 0:
+        parser.error("restart, retry, and circuit-breaker counts cannot be negative")
+    if args.file_timeout_seconds < 10 or args.retry_delay_seconds < 0:
+        parser.error("--file-timeout-seconds must be at least 10 and --retry-delay-seconds cannot be negative")
+    if args.circuit_breaker_window_seconds < 10 or args.circuit_breaker_cooldown_seconds < 1:
+        parser.error("circuit-breaker window must be at least 10 seconds and cooldown at least 1 second")
     if args.ocr_transaction_cost < 0:
         parser.error("--ocr-transaction-cost cannot be negative")
     if args.included_monthly_capacity < 0 or args.migration_months < 1:
@@ -1958,24 +2479,25 @@ def main() -> int:
 
     start = dt.datetime.now()
     stamp = start.strftime("%Y%m%d_%H%M%S")
-    output_path = Path(args.output) if args.output else Path(f"Purview_Migration_OCR_Cost_v11_{stamp}.xlsx")
+    output_path = Path(args.output) if args.output else Path(f"Purview_Migration_OCR_Cost_v12_{stamp}.xlsx")
     log_dir = Path(args.log_dir)
     log_path = setup_logging(log_dir, args.verbose)
-    resource_csv = log_dir / f"ResourceMetrics_MigrationOCR_v11_{stamp}.csv"
-    hash_db = log_dir / f"EmbeddedImageHashes_v11_{stamp}.sqlite"
+    resource_csv = log_dir / f"ResourceMetrics_MigrationOCR_v12_{stamp}.csv"
+    hash_db = log_dir / f"EmbeddedImageHashes_v12_{stamp}.sqlite"
     counters = Counters()
     monitor = ResourceMonitor(resource_csv, args.resource_sample_seconds, counters, args.max_processors)
     dedup_store = DedupStore(hash_db)
     monitor.start()
     try:
-        sources = load_sources(Path(args.gatekeepers), args.sheet)
+        sources = load_sources(Path(args.source_locations), args.sheet)
         logging.info("Loaded %s source paths", len(sources))
-        results, exception_records, source_errors, pipeline_frame, pipeline_start = scan_sources(sources, args, counters, dedup_store)
+        results, exception_records, source_errors, pipeline_frame, source_coverage, pipeline_start = scan_sources(sources, args, counters, dedup_store)
         monitor.stop()
         detail = pd.DataFrame([asdict(result) for result in results])
         if detail.empty:
             detail = pd.DataFrame(columns=[field.name for field in FileResult.__dataclass_fields__.values()])
         detail = apply_tiff_estimates(detail)
+        detail = apply_non_tiff_image_exception_estimates(detail)
         detail = apply_office_exception_estimates(detail)
         exceptions = pd.DataFrame([asdict(record) for record in exception_records])
         source_errors_frame = pd.DataFrame(source_errors)
@@ -2000,6 +2522,7 @@ def main() -> int:
             start,
             end,
             sources,
+            args,
             detail,
             counters,
             log_path,
@@ -2021,6 +2544,7 @@ def main() -> int:
             ("Image File Detail", image_detail),
             ("Duplicate Image Summary", duplicates),
             ("Exceptions", exceptions),
+            ("Source Coverage", source_coverage),
             ("Source Errors", source_errors_frame),
             ("Pipeline Metrics", pipeline_frame),
             ("Resource Metrics", resource_frame),
@@ -2046,4 +2570,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    mp.freeze_support()
     raise SystemExit(main())
